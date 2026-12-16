@@ -26,8 +26,21 @@ public actor MediaProber {
         inflight[variant.id] = task
         let result = await task.value
         inflight[variant.id] = nil
-        cache[variant.id] = result
+        // A temporary answer teaches nothing (D-139), so it is never kept: asked again, the version is checked again.
+        if !result.temporary { cache[variant.id] = result }
         if cache.count > 20000 { cache.removeAll(keepingCapacity: true) }
+        return result
+    }
+
+    /// Checks a version, and again after each delay while the site answers only for a while (a limit, a server error, a
+    /// lost connection), so an item shows its size once the host recovers (B14-1, S7-5).
+    public func probe(_ variant: MediaVariant, context: RequestContext, retryingAfter delays: [Duration]) async -> ProbeResult {
+        var result = await probe(variant, context: context)
+        for delay in delays where result.temporary {
+            try? await Task.sleep(for: delay)
+            if Task.isCancelled { break }
+            result = await probe(variant, context: context)
+        }
         return result
     }
 

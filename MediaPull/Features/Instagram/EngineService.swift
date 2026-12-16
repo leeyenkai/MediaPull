@@ -115,6 +115,9 @@ final class EngineService {
     var lookupErrors: [String: String] = [:]
     @ObservationIgnored private var instagramQueue: [(job: Job, run: () async -> Void)] = []
     @ObservationIgnored private var instagramBusy = false
+    /// Account look-ups waiting for the running Instagram job: they go before queued pulls, so a pull of a renamed account
+    /// knows its id when it chooses its folder (I21-2).
+    @ObservationIgnored private var lookupsWaiting = 0
 
     init(app: AppModel) {
         self.app = app
@@ -208,10 +211,21 @@ final class EngineService {
         if instagramBusy {
             // Wait for the running Instagram job, then look the account up.
             lookupErrors[username] = "Account details appear once the current Instagram job finishes."
+            lookupsWaiting += 1
             while instagramBusy, !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(2))
             }
-            guard !Task.isCancelled else { return }
+            lookupsWaiting -= 1
+            guard !Task.isCancelled else {
+                pumpInstagram()
+                return
+            }
+            // The job it waited for may have hit a checkpoint: nothing asks Instagram again then (R-1114 (5), I22-1).
+            guard canRunInstagram else {
+                lookupErrors[username] = gateMessage ?? "Instagram is not available right now."
+                pumpInstagram()
+                return
+            }
             lookupErrors[username] = nil
         }
         // A lookup is an Instagram request too: pulls wait for it, one at a time (R-1113).
@@ -476,7 +490,7 @@ final class EngineService {
     /// Runs queued Instagram jobs one at a time. Each job's task is the running pull, so Cancel
     /// stops the engine immediately.
     private func pumpInstagram() {
-        guard !instagramBusy else { return }
+        guard !instagramBusy, lookupsWaiting == 0 else { return }
         while let next = instagramQueue.first, next.job.state.isFinished {
             instagramQueue.removeFirst()
         }
@@ -826,7 +840,7 @@ final class EngineService {
         }
         func rememberPost(_ key: String, account user: String, owner: String?) async {
             guard let folder = postPlaces[user]?.folder, FileManager.default.fileExists(atPath: folder.path) else { return }
-            var record = await app.accountFolders.record(account: user, folder: folder)
+            var record = await app.accountFolders.record(account: user, folder: folder, userID: currentID(of: user))
             // Only a folder this pull made learns its account's id from a post: an older folder learns it at its own
             // update, so a post of whoever has the name now never gives it that id (audit 7, A7-M2; D-92).
             if let owner, record.userID == nil, madePostFolders.contains(user) {
@@ -1016,8 +1030,22 @@ final class EngineService {
                         if let followed = target.accountFolder { into.url = followed }
                         itemTarget = into.exactTarget(source: "", site: "")
                     }
-                    let (outcome, note) = await pipeline.saveStaged(file.path, item: item, target: itemTarget, settings: settings,
-                                                                    index: index)
+                    // A file of the post known only by its place that holds this very picture is this item, edited in
+                    // place since (A14-3, I14-2): the download is dropped as already there.
+                    var held: URL?
+                    if let current = place, target.accountFolder == current.folder, let post = context.postID,
+                       current.index.placeFiles[post] != nil
+                    {
+                        let staged = file.path, folderIndex = current.index
+                        held = await Task.detached(priority: .userInitiated) {
+                            AccountFolders.heldByPlace(post: post, staged: staged, in: folderIndex)
+                        }.value
+                    }
+                    let (outcome, note): (SaveOutcome, String?) = if let held {
+                        (.duplicate(held), nil)
+                    } else {
+                        await pipeline.saveStaged(file.path, item: item, target: itemTarget, settings: settings, index: index)
+                    }
                     try? FileManager.default.removeItem(at: file.path)
                     // A file that failed earlier (before a Resume) and is saved or found now is no longer a failure
                     // (audit 10, A10-m4).
@@ -1237,8 +1265,9 @@ final class EngineService {
 
     /// Starts a continuation for each place where posts may still be missing in an account folder (D-87).
     func continuePlaces(of folder: URL, account: String, draft: PullDraft, window: WindowModel?) async {
+        let userID = currentID(of: account)
         guard let record = await app.accountFolders.all().first(where: {
-            AccountFolderStore.key($0.path) == AccountFolderStore.key(folder.path) && $0.account == account.lowercased()
+            AccountFolderStore.key($0.path) == AccountFolderStore.key(folder.path) && $0.belongs(to: account, userID: userID)
         }) else { return }
         for place in record.places ?? [] {
             var next = draft
@@ -1271,6 +1300,7 @@ final class EngineService {
         // folder is, never inside it or in a numbered new folder (A12-M2, audit 13, A13-M4).
         let saveFolder = await accountsBase(root.url, except: account)
         let name = ownName ?? draft.folderName.nonEmpty ?? account
+        let userID = currentID(of: account)
         // A folder chosen when the pull was queued is followed to where it is now (renamed or moved since).
         var chosen: URL?
         if ownName == nil, let id = draft.accountFolderID {
@@ -1294,14 +1324,14 @@ final class EngineService {
             }
             return (existing, AccountFolders.index(existing), AccountFolders.sortsByType(existing), true)
         }.value
-        var record = existing ? await app.accountFolders.record(account: account, folder: folder) : nil
+        var record = existing ? await app.accountFolders.record(account: account, folder: folder, userID: userID) : nil
         if let new = record {
             await adoptEarlierMemory(of: new, account: account)
             // What the folder holds now is remembered, so an item deleted from it later stays deleted, a folder an earlier
             // version made included (D-79, D-98, audit 15, C15-M1).
             let keys = index.identities.filter { !$0.hasPrefix("igpost:") }
             if !keys.isSubset(of: new.keys) { await app.accountFolders.addKeys(keys, to: new.id) }
-            record = await app.accountFolders.record(account: account, folder: folder)
+            record = await app.accountFolders.record(account: account, folder: folder, userID: userID)
         }
         return AccountPlace(folder: folder, index: index, record: record, sortsByType: byType)
     }
@@ -1316,12 +1346,15 @@ final class EngineService {
             (AccountFolders.index(folder), AccountFolders.sortsByType(folder))
         }.value
         let key = AccountFolderStore.key(folder.path)
-        var record = await app.accountFolders.all().first { $0.account == account.lowercased() && AccountFolderStore.key($0.path) == key }
+        let userID = currentID(of: account)
+        // Under this name first, else under an earlier name of the account (I19-1).
+        let here = await app.accountFolders.all().filter { AccountFolderStore.key($0.path) == key }
+        var record = here.first { $0.account == account.lowercased() } ?? here.first { $0.belongs(to: account, userID: userID) }
         // As an Update: what the remembered folder holds now is remembered, so a file deleted later stays deleted (A25-m2).
         let keys = index.identities.filter { !$0.hasPrefix("igpost:") }
         if let found = record, !keys.isSubset(of: found.keys) {
             await app.accountFolders.addKeys(keys, to: found.id)
-            record = await app.accountFolders.record(account: account, folder: folder)
+            record = await app.accountFolders.record(account: account, folder: folder, userID: userID)
         }
         return AccountPlace(folder: folder, index: index, record: record, sortsByType: byType)
     }
@@ -1333,9 +1366,14 @@ final class EngineService {
     func accountsBase(_ saveFolder: URL, except account: String) async -> URL {
         let root = app.root(containing: saveFolder)?.url
         var around: URL?
-        if let record = app.accountFolder(containing: saveFolder), record.account != account.lowercased() {
+        let containing = app.accountFolder(containing: saveFolder)
+        // The account's own folder under an earlier name is its own (I19-1); its files name that name, so they are not read.
+        let ownUnderOldName = containing.map {
+            $0.account != account.lowercased() && $0.belongs(to: account, userID: currentID(of: account))
+        } ?? false
+        if let record = containing, record.account != account.lowercased(), !ownUnderOldName {
             around = URL(fileURLWithPath: record.path, isDirectory: true)
-        } else {
+        } else if !ownUnderOldName {
             let detected = await Task.detached(priority: .userInitiated) { AccountFolders.detect(saveFolder, stopAt: root) }.value
             if let detected, detected.account != account.lowercased() { around = detected.folder }
         }
@@ -1345,15 +1383,18 @@ final class EngineService {
     }
 
     func recordedFolder(of account: String, around saveFolder: URL) async -> URL? {
-        let mine = await app.accountFolders.all().filter { $0.account == account.lowercased() }
-        let key = AccountFolderStore.key(saveFolder.path)
-        let containing = mine.filter {
-            let own = AccountFolderStore.key($0.path)
-            return key == own || key.hasPrefix(own + "/")
-        }.max { $0.path.count < $1.path.count }
-        let inside = mine.filter { AccountFolderStore.key($0.path).hasPrefix(key + "/") }
-            .max { ($0.lastUpdate ?? .distantPast, -$0.path.count) < ($1.lastUpdate ?? .distantPast, -$1.path.count) }
-        return (containing ?? inside).map { URL(fileURLWithPath: $0.path, isDirectory: true) }
+        AccountFolderStore.remembered(of: account, userID: currentID(of: account), around: saveFolder,
+                                      in: await app.accountFolders.all()).map { URL(fileURLWithPath: $0.path, isDirectory: true) }
+    }
+
+    /// The id of whoever has `account`'s name now, as a look-up or pull of this session reported it: it finds the folder of
+    /// an account that renamed itself under its earlier name (I19-1). Never the stored first-seen id, which can be someone
+    /// who had the name before.
+    func currentID(of account: String) -> String? {
+        let name = account.lowercased()
+        guard let info = accounts[account] ?? accounts[name] ?? accounts.first(where: { $0.key.lowercased() == name })?.value,
+              info.username.lowercased() == name else { return nil }
+        return info.userID?.nonEmpty
     }
 
     /// A folder whose record has never been updated takes over where an earlier version's interrupted pull of the account
@@ -1448,11 +1489,23 @@ final class EngineService {
             return .failure(VideoLookupError(message: "Instagram videos are downloaded with the Instagram options: enter the post or "
                     + "Reel address in Downloads."))
         }
+        let typed = CookieDomains.domains(address: url, site: [])
+        let first = await videoInfo(for: url, bridge: bridge, cookieDomains: typed)
+        // Members-only and age-checked videos list their formats only with the browser's sign-in for the site, which can
+        // be on another domain than the address (a youtu.be link's is youtube.com's): asked again with it (I20-3).
+        guard case let .success(info) = first else { return first }
+        let site = CookieDomains.domains(address: url, site: [info.webpageURL.host])
+        guard site.count > typed.count, !(await app.cookies(forDomain: site[0])).isEmpty else { return first }
+        let second = await videoInfo(for: url, bridge: bridge, cookieDomains: site)
+        if case .success = second { return second }
+        return first
+    }
+
+    private func videoInfo(for url: URL, bridge: BridgeClient, cookieDomains: [String]) async -> Result<VideoInfo, VideoLookupError> {
         var request = BridgeRequest(op: "video_info")
         request.url = url.absoluteString
         request.userAgent = app.userAgent
-        // Members-only and age-checked videos list their formats only with the browser's sign-in for that site.
-        let cookies = EngineCookies.optional(await app.cookies(forDomain: PublicSuffix.shared.registrableDomain(url.host ?? "")))
+        let cookies = EngineCookies.optional(await app.cookies(forDomains: cookieDomains))
         defer { if let cookies { Task { await cookies.finish() } } }
         request.cookies = cookies?.file.path
         var message = "No downloadable video was found on this page."
@@ -1561,8 +1614,9 @@ final class EngineService {
         let selector = format.selector(height: height, policy: app.preferences.video, av1Decodable: FFmpeg.canDecodeAV1)
         request.video = BridgeRequest.Video(format: selector.format, formatSort: selector.sort, merge: selector.merge)
         request.extras = extras
-        // Members-only and age-checked videos use the browser's sign-in for that site.
-        let cookies = EngineCookies.optional(await app.cookies(forDomain: PublicSuffix.shared.registrableDomain(url.host ?? "")))
+        // Members-only and age-checked videos use the browser's sign-in for the site, as its page names it (I20-3).
+        let domains = CookieDomains.domains(address: url, site: [info.webpageURL.host])
+        let cookies = EngineCookies.optional(await app.cookies(forDomains: domains))
         defer { if let cookies { Task { await cookies.finish() } } }
         request.cookies = cookies?.file.path
 
@@ -1662,6 +1716,12 @@ final class EngineService {
         if savedNow == 0, failure == nil, job.failed == 0, job.skipped > 0 || job.saved + job.duplicates > 0 {
             // Skipped for a reason of its own (its name taken, say), or a Retry that found everything saved already: not a
             // failure (audit 13, A13-m2; audit 17, C17-m3).
+            app.jobs.finish(job, .completed)
+        } else if savedNow == 0, failure == nil, job.failed == 0,
+                  extras.playlistItems != nil || extras.dateAfter != nil || extras.dateBefore != nil
+        {
+            // A range or date window that matched nothing: done, with nothing to retry (I16-4).
+            job.notes.append("Nothing matched the range or dates.")
             app.jobs.finish(job, .completed)
         } else if savedNow == 0, neverAvailable, job.failed == 0 {
             // A Retry whose videos can no longer be downloaded leaves what the job saved as it was (audit 16, A16-m6).
@@ -1823,7 +1883,7 @@ final class EngineService {
     }
 
     @discardableResult
-    func startSiteScan(url: URL, category: String, window: WindowModel) -> Job? {
+    func startSiteScan(url: URL, category: String, site known: SiteInfo? = nil, window: WindowModel) -> Job? {
         guard let bridge else { return nil }
         let job = Job(kind: .scan, title: "Scanning \(url.host ?? category)")
         job.subtitle = "Site extractor: \(category)"
@@ -1834,8 +1894,11 @@ final class EngineService {
             job.state = .running
             let work = UUID().uuidString
             let staging = self.app.enginePaths?.staging.appendingPathComponent(work, isDirectory: true)
-            let domain = PublicSuffix.shared.registrableDomain(url.host ?? "")
-            let cookies = EngineCookies.optional(await self.app.cookies(forDomain: domain))
+            // The site's sign-in, wherever the address is (I20-3); the site is read locally, without a request.
+            var site = known
+            if site == nil { site = await self.siteInfo(for: url) }
+            let domains = site?.cookieDomains(for: url) ?? CookieDomains.domains(address: url, site: [])
+            let cookies = EngineCookies.optional(await self.app.cookies(forDomains: domains))
             defer {
                 if let staging { try? FileManager.default.removeItem(at: staging) }
                 if let cookies { Task { await cookies.finish() } }
@@ -1958,8 +2021,8 @@ final class EngineService {
                 return
             }
             try? FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
-            let domain = PublicSuffix.shared.registrableDomain(url.host ?? "")
-            let cookies = EngineCookies.optional(await self.app.cookies(forDomain: domain))
+            // The site's sign-in, wherever the address is (I20-3).
+            let cookies = EngineCookies.optional(await self.app.cookies(forDomains: site.cookieDomains(for: url)))
             defer {
                 try? FileManager.default.removeItem(at: staging)
                 if let cookies { Task { await cookies.finish() } }

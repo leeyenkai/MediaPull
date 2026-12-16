@@ -221,7 +221,8 @@ public enum ImageConversion {
         for (dictionaryKey, unclamped, clamped) in pairs {
             if let dictionary = properties[dictionaryKey] as? [CFString: Any] {
                 let value = (dictionary[unclamped] as? NSNumber)?.doubleValue ?? (dictionary[clamped] as? NSNumber)?.doubleValue
-                if let value, value > 0.005 { return value }
+                // Browsers, and ImageIO's own clamped delay, show a frame of 10 ms or less for 100 ms (audit 2026-12-16-18, E18-1).
+                if let value, value > 0.0105 { return value }
                 return 0.1
             }
         }

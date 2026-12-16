@@ -153,14 +153,21 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKD
         return (dictionary["atBottom"] as? Bool ?? true, dictionary["moved"] as? Bool ?? false, dictionary["total"] as? Int ?? 0)
     }
 
-    func readBlob(_ url: URL) async -> Data? {
-        let result = try? await webView.callAsyncJavaScript(
-            "return window.__mediapullReadBlob ? await window.__mediapullReadBlob(u) : null", arguments: ["u": url.absoluteString],
-            in: nil, contentWorld: WebViewSetup.world
-        )
-        guard let text = result as? String else { return nil }
+    /// Reads a page-made picture in the frame that made it when that frame is known (S18-1), else in the page itself.
+    func readBlob(_ url: URL, frameURL: URL? = nil) async -> Data? {
+        let frame = frameURL.flatMap { handler.frame(at: $0) }
+        var text = await readBlob(url, in: frame)
+        if text == nil, frame != nil { text = await readBlob(url, in: nil) }
+        guard let text else { return nil }
         // Up to about 33 MB of base64: decoded off the main actor.
         return await Task.detached(priority: .userInitiated) { Data(base64Encoded: text) }.value
+    }
+
+    private func readBlob(_ url: URL, in frame: WKFrameInfo?) async -> String? {
+        try? await webView.callAsyncJavaScript(
+            "return window.__mediapullReadBlob ? await window.__mediapullReadBlob(u) : null", arguments: ["u": url.absoluteString],
+            in: frame, contentWorld: WebViewSetup.world
+        ) as? String
     }
 
     // MARK: Navigation
@@ -228,6 +235,7 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, WKD
 
     func webView(_ webView: WKWebView, didCommit _: WKNavigation!) {
         lastError = nil
+        handler.forgetFrames()
         if let url = webView.url { onCommit?(url) }
     }
 

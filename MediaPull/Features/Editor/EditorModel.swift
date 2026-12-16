@@ -113,8 +113,9 @@ final class EditorModel: UnsavedEditing {
         turns % 4 != 0 || flipped || crop.width < 0.999 || crop.height < 0.999
     }
 
+    // Compared as typed, so a name the field cannot hold as it is (a trailing space) is no change (D-157 verification).
     var hasNameChange: Bool {
-        name.trimmingCharacters(in: .whitespacesAndNewlines) != originalName
+        name.trimmingCharacters(in: .whitespacesAndNewlines) != originalName.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     var outputSize: PixelSize? {
@@ -140,7 +141,7 @@ final class EditorModel: UnsavedEditing {
         switch request.subject {
         case let .file(url):
             sourceFile = url
-            openedIdentity = AccountFolderRecord.number(of: url)
+            openedIdentity = FileOps.identity(of: url)
             originalName = url.deletingPathExtension().lastPathComponent
             fileExtension = url.pathExtension
         case let .item(id):
@@ -312,7 +313,7 @@ final class EditorModel: UnsavedEditing {
     /// Library file: replace it (the original goes to the Trash) or save a copy next to it.
     func saveFile(asCopy: Bool) async -> URL? {
         guard case let .file(url) = request.subject, !isSaving else { return nil }
-        guard openedIdentity == nil || AccountFolderRecord.number(of: url) == openedIdentity else {
+        guard FileOps.isStill(url, openedIdentity) else {
             message = Self.changedMessage(url)
             return nil
         }
@@ -343,7 +344,11 @@ final class EditorModel: UnsavedEditing {
             }
             let edited = try await writeEdited()
             let stem = asCopy ? (hasNameChange ? cleanName : "\(cleanName) edited") : cleanName
-            let wanted = folder.appendingPathComponent(FileNaming.fileName(stem: stem, ext: format.fileExtension))
+            // A Replace with no new name keeps the original's own name, even one the editor would not make (a colon).
+            let sameFormat = format.fileExtension.caseInsensitiveCompare(fileExtension) == .orderedSame
+            let wanted = !asCopy && !hasNameChange
+                ? folder.appendingPathComponent(sameFormat ? url.lastPathComponent : "\(originalName).\(format.fileExtension)")
+                : folder.appendingPathComponent(FileNaming.fileName(stem: stem, ext: format.fileExtension))
             // The edit's metadata: the original's, with the new size and checksum (R-3202); a copy drops the identity keys.
             let metadata = try await Task.detached(priority: .userInitiated) { () throws -> Data? in
                 var values: [String: FileOps.MetadataValue] = ["edited": .bool(true), "sha256": .string(try FileHasher.sha256(of: edited))]

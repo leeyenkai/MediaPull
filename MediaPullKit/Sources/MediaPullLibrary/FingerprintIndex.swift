@@ -9,9 +9,20 @@ public actor FingerprintIndex {
         var size: Int64
         var modified: Double
         var sha256: String
+        /// For a file saved with other content than was downloaded (converted): the download's checksum. A re-encode is not
+        /// byte-identical, so only this says a later save of the same download has nothing new to keep (S19-2).
+        var original: String?
+    }
+
+    /// A scope's media files by size, listed afresh for every look-up, as 1.9.2 did: the cache D-158 kept between saves
+    /// (S19-3) missed changes in three ways in two rounds, and was taken back (D-160).
+    struct Listing {
+        var bySize: [Int64: [String]]
     }
 
     private var entries: [String: Entry] = [:]
+    /// Paths by the checksum of the download they were converted from.
+    private var converted: [String: Set<String>] = [:]
     private let storeURL: URL?
     private var dirty = false
     private var saveScheduled = false
@@ -22,29 +33,21 @@ public actor FingerprintIndex {
            let decoded = try? JSONDecoder().decode([String: Entry].self, from: data)
         {
             entries = decoded
+            for (path, entry) in decoded {
+                if let original = entry.original { converted[original, default: []].insert(path) }
+            }
         }
     }
 
     static let mediaExtensions: Set<String> = MediaFormat.knownExtensions
+    static let listingKeys: [URLResourceKey] = [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey, .isDirectoryKey]
 
     /// An existing file in `folder` (and, if `recursive`, its subfolders) with this content.
     public func duplicate(sha256: String, size: Int64, in folder: URL, recursive: Bool) -> URL? {
-        let manager = FileManager.default
-        let keys: [URLResourceKey] = [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey]
-        var candidates: [URL] = []
-        if recursive {
-            guard let enumerator = manager.enumerator(at: folder, includingPropertiesForKeys: keys,
-                                                      options: [.skipsHiddenFiles, .skipsPackageDescendants])
-            else { return nil }
-            for case let url as URL in enumerator {
-                candidates.append(url)
-            }
-        } else {
-            candidates = (try? manager.contentsOfDirectory(at: folder, includingPropertiesForKeys: keys,
-                                                           options: [.skipsHiddenFiles])) ?? []
-        }
-        for url in candidates where Self.mediaExtensions.contains(url.pathExtension.lowercased()) {
-            guard let values = try? url.resourceValues(forKeys: Set(keys)), values.isRegularFile == true,
+        let keys: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey]
+        for path in listing(of: folder, recursive: recursive).bySize[size] ?? [] {
+            let url = URL(fileURLWithPath: path)
+            guard let values = try? url.resourceValues(forKeys: keys), values.isRegularFile == true,
                   let fileSize = values.fileSize, Int64(fileSize) == size
             else { continue }
             let modified = values.contentModificationDate?.timeIntervalSince1970 ?? 0
@@ -62,6 +65,70 @@ public actor FingerprintIndex {
         return nil
     }
 
+    /// A file in `folder` (and, if `recursive`, below it) saved earlier from a download with this checksum, and not
+    /// changed since (S19-2).
+    public func convertedCopy(of original: String, in folder: URL, recursive: Bool) -> URL? {
+        let top = folder.standardizedFileURL.path
+        for path in converted[original] ?? [] {
+            guard let entry = entries[path], entry.original == original else { continue }
+            let url = URL(fileURLWithPath: path)
+            let parent = url.deletingLastPathComponent().standardizedFileURL.path
+            guard parent == top || recursive && parent.hasPrefix(top.hasSuffix("/") ? top : top + "/") else { continue }
+            guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey]),
+                  values.isRegularFile == true, values.fileSize.map(Int64.init) == entry.size,
+                  (values.contentModificationDate?.timeIntervalSince1970 ?? 0) == entry.modified
+            else { continue }
+            return url
+        }
+        // Moved or renamed since inside the scope (Organise keeps a file's content and modification date): found among the
+        // files of its size and date, by its own checksum (A21-2).
+        let recorded = (converted[original] ?? []).compactMap { entries[$0] }.filter { $0.original == original }
+        guard !recorded.isEmpty else { return nil }
+        let listed = listing(of: folder, recursive: recursive)
+        for entry in recorded {
+            for path in listed.bySize[entry.size] ?? [] where entries[path]?.sha256 != entry.sha256 || entries[path]?.original == nil {
+                let url = URL(fileURLWithPath: path)
+                guard (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate?
+                    .timeIntervalSince1970 == entry.modified, !FileFlags.isDataless(url),
+                    let hash = try? FileHasher.sha256(of: url), hash == entry.sha256 else { continue }
+                entries[path] = Entry(size: entry.size, modified: entry.modified, sha256: hash, original: original)
+                converted[original, default: []].insert(path)
+                dirty = true
+                scheduleSave()
+                return url
+            }
+        }
+        return nil
+    }
+
+    private func listing(of folder: URL, recursive: Bool) -> Listing {
+        let top = folder.standardizedFileURL.path
+        let manager = FileManager.default
+        var listing = Listing(bySize: [:])
+        let base = URL(fileURLWithPath: top, isDirectory: true)
+        var found: [URL] = []
+        if recursive {
+            if let enumerator = manager.enumerator(at: base, includingPropertiesForKeys: Self.listingKeys,
+                                                   options: [.skipsHiddenFiles, .skipsPackageDescendants])
+            {
+                for case let url as URL in enumerator {
+                    found.append(url)
+                }
+            }
+        } else {
+            found = (try? manager.contentsOfDirectory(at: base, includingPropertiesForKeys: Self.listingKeys,
+                                                      options: [.skipsHiddenFiles])) ?? []
+        }
+        // Media names first, as 1.9.2 did: folders and metadata files are never asked for their details (A23-2).
+        for url in found where Self.mediaExtensions.contains(url.pathExtension.lowercased()) {
+            guard let values = try? url.resourceValues(forKeys: Set(Self.listingKeys)), values.isRegularFile == true,
+                  let size = values.fileSize
+            else { continue }
+            listing.bySize[Int64(size), default: []].append(url.path)
+        }
+        return listing
+    }
+
     private var reserved = Set<String>()
 
     /// Claims the right to place content with this checksum in `folder`, so two concurrent saves of
@@ -74,11 +141,15 @@ public actor FingerprintIndex {
         reserved.remove(folder.standardizedFileURL.path + "\u{0}" + sha256)
     }
 
-    public func record(_ url: URL, sha256: String) {
+    /// A file MediaPull has just placed: its checksum, and the download's when it was saved with other content (S19-2).
+    public func record(_ url: URL, sha256: String, original: String? = nil) {
         guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
               let size = values.fileSize
         else { return }
-        entries[url.path] = Entry(size: Int64(size), modified: values.contentModificationDate?.timeIntervalSince1970 ?? 0, sha256: sha256)
+        let original = original == sha256 ? nil : original
+        entries[url.path] = Entry(size: Int64(size), modified: values.contentModificationDate?.timeIntervalSince1970 ?? 0, sha256: sha256,
+                                  original: original)
+        if let original { converted[original, default: []].insert(url.path) }
         dirty = true
         scheduleSave()
     }

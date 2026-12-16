@@ -150,8 +150,9 @@ struct LocationClusterMap: View {
                             }
                             guard let a = proxy.convert(value.startLocation, from: .local),
                                   let b = proxy.convert(value.location, from: .local) else { return }
-                            let drawn = MapClusters.Area(south: min(a.latitude, b.latitude), west: min(a.longitude, b.longitude),
-                                                         north: max(a.latitude, b.latitude), east: max(a.longitude, b.longitude))
+                            // West is the corner on the left: across the date line it has the larger longitude.
+                            let drawn = MapClusters.Area.drawn((Double(value.startLocation.x), a.latitude, a.longitude),
+                                                               (Double(value.location.x), b.latitude, b.longitude))
                             onChoose(points.filter { drawn.contains(latitude: $0.latitude, longitude: $0.longitude) }.map(\.id))
                         })
                 }

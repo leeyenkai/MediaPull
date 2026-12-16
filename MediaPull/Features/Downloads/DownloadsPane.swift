@@ -314,11 +314,11 @@ struct GalleryForm: View {
                 }
                 Spacer()
                 Button("Save As…") { model.chooseExactFolder { start(into: $0) } }
-                    .disabled(!choices.isEmpty && downloads.include.isEmpty)
+                    .disabled(!choices.isEmpty && downloads.include.isEmpty || range == .notARange)
                     .help("Choose the folder the files go into, exactly; only what it does not hold yet is added")
                 Button("Download") { start() }
                     .buttonStyle(.borderedProminent)
-                    .disabled(!choices.isEmpty && downloads.include.isEmpty || model.saveFolder == nil)
+                    .disabled(!choices.isEmpty && downloads.include.isEmpty || model.saveFolder == nil || range == .notARange)
             }
             signInNotice
             if !choices.isEmpty {
@@ -358,8 +358,13 @@ struct GalleryForm: View {
                 }
             }
             LabeledContent("Items") {
-                TextField("All", text: $downloads.range, prompt: Text("All, or a range such as 1-50"))
-                    .labelsHidden()
+                VStack(alignment: .leading, spacing: 2) {
+                    TextField("All", text: $downloads.range, prompt: Text("All, or a range such as 1-50"))
+                        .labelsHidden()
+                    if range == .notARange {
+                        Text("Not a range").font(.caption).foregroundStyle(.red)
+                    }
+                }
             }
             // What the library holds now is skipped (D-103, audit 19, A19-m2).
             Toggle("Skip what was downloaded from this address and is still here", isOn: $downloads.onlyNew)
@@ -376,16 +381,20 @@ struct GalleryForm: View {
             HStack {
                 Spacer()
                 // The form's own address, which can differ from the page in the browser.
-                Button("List in Extracted Media") { _ = app.engines.startSiteScan(url: url, category: site.category, window: model) }
+                Button("List in Extracted Media") {
+                    _ = app.engines.startSiteScan(url: url, category: site.category, site: site, window: model)
+                }
                     .help("List everything without saving it, then pick what to save")
             }
         }
         .task(id: site.category) {
-            // The same domain the download sends cookies for (EngineService.startGalleryDownload).
-            let domain = PublicSuffix.shared.registrableDomain(url.host ?? "")
-            hasSession = !(await app.cookies(forDomain: domain)).isEmpty
+            // The same domains the download sends cookies for (EngineService.startGalleryDownload, I20-3).
+            hasSession = !(await app.cookies(forDomains: site.cookieDomains(for: url))).isEmpty
         }
     }
+
+    /// The Items field, checked before the engine gets it (I20-2).
+    private var range: ItemRange.Reading { ItemRange.read(downloads.range, for: .gallery) }
 
     private var pageDescription: String {
         let kind: String = switch site.subcategory {
@@ -440,6 +449,7 @@ struct GalleryForm: View {
 
     /// `exactFolder`: Save As (D-108), exactly into that folder.
     private func start(into exactFolder: URL? = nil) {
+        guard range != .notARange else { return }
         guard var root = (exactFolder ?? model.saveFolder).map(app.destination(for:)) else { return }
         root.exact = exactFolder != nil
         // Save As keeps no memory, the site's remembered parts and switches included (D-108, B26-m2).
@@ -447,7 +457,7 @@ struct GalleryForm: View {
         let dates = downloads.dateWindow.bounds(from: downloads.dateFrom, to: downloads.dateTo)
         let include = choices.filter { downloads.include.contains($0) }
         let switches = Dictionary(uniqueKeysWithValues: app.sites.switches(key).map { ($0.key, downloads.switches[$0.key] ?? $0.default) })
-        app.engines.startGalleryDownload(url: url, site: site, include: include, switches: switches, range: downloads.range.nonEmpty,
+        app.engines.startGalleryDownload(url: url, site: site, include: include, switches: switches, range: range.value,
                                          from: dates.from, to: dates.to, onlyNew: downloads.onlyNew, root: root, window: model)
     }
 }

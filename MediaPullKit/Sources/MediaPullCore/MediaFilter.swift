@@ -138,17 +138,20 @@ public extension MediaFilter {
             return groups
         }
         if item.flags.contains(.inIframe) { groups.insert(.iframe) }
+        // Every way the page named each version, not only the first (S14-1, D-149 (6)).
         for variant in item.variants {
-            switch variant.origin {
-            case .img, .lazy, .data, .blob, .svg, .icon: groups.insert(.imageTag)
-            case .srcset, .picture: groups.insert(.srcset)
-            case .css: groups.insert(.css)
-            case .video, .audio, .poster: groups.insert(.video)
-            case .meta: groups.insert(.meta)
-            case .link: groups.insert(.link)
-            case .network: groups.insert(.network)
-            case .document: groups.insert(.pdf)
-            case .cdnRewrite, .engine, .engineDash, .engineThumbnail: break
+            for origin in variant.seenAs.union([variant.origin]) {
+                switch origin {
+                case .img, .lazy, .data, .blob, .svg, .icon: groups.insert(.imageTag)
+                case .srcset, .picture: groups.insert(.srcset)
+                case .css: groups.insert(.css)
+                case .video, .audio, .poster: groups.insert(.video)
+                case .meta: groups.insert(.meta)
+                case .link: groups.insert(.link)
+                case .network: groups.insert(.network)
+                case .document: groups.insert(.pdf)
+                case .cdnRewrite, .engine, .engineDash, .engineThumbnail: break
+                }
             }
         }
         return groups
@@ -198,8 +201,14 @@ public extension MediaFilter {
         }
         if hideDuplicates, item.flags.contains(.duplicate) { return false }
         if !kinds.isEmpty, !kinds.contains(item.kind) { return false }
+        // An unknown format passes until a probe names it, as an unknown size does (R-1006, S18-2): hidden, it would never
+        // be probed.
         if !formats.isEmpty {
-            guard let format, formats.contains(format) else { return false }
+            if let format {
+                if !formats.contains(format) { return false }
+            } else if excludeUnknown {
+                return false
+            }
         }
 
         let needsSize = minWidth != nil || minHeight != nil || maxWidth != nil || maxHeight != nil || minShortSide != nil
@@ -263,7 +272,9 @@ public extension MediaFilter {
         if !prepared.needle.isEmpty {
             func has(_ text: String?) -> Bool { text.map { !$0.isEmpty && $0.lowercased().contains(prepared.needle) } ?? false }
             let engine = item.source.engine
-            guard has(item.best?.url.absoluteString) || has(item.alt) || has(item.groupTitle) || has(engine?.description)
+            // An inline picture's address is its content, up to 8 MB: never searched (S20-3).
+            let address = item.best.flatMap { $0.origin == .data || $0.url.scheme == "data" ? nil : $0.url.absoluteString }
+            guard has(address) || has(item.alt) || has(item.groupTitle) || has(engine?.description)
                 || has(engine?.title) || has(engine?.username)
             else { return false }
         }

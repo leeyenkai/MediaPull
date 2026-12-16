@@ -357,6 +357,15 @@ final class AppModel {
         await CookieBridge.cookies(registrableDomain: domain)
     }
 
+    /// The browser's cookies of several registrable domains (a site's own and a typed address's, I20-3).
+    func cookies(forDomains domains: [String]) async -> [CookieRecord] {
+        var out: [CookieRecord] = []
+        for domain in domains {
+            out += await CookieBridge.cookies(registrableDomain: domain)
+        }
+        return out
+    }
+
     // MARK: Engines
 
     var enginesAvailable: Bool { engineManager != nil }
@@ -579,7 +588,8 @@ final class AppModel {
             job.state = .running
             let present = await Task.detached(priority: .userInitiated) {
                 alreadySaved.filter { id, url in
-                    versionsThen[id] != nil && versionsThen[id] == bestNow[id] && stampsThen[id].map { FileStamp(of: url) == $0 } ?? false
+                    bestNow[id].map { versionsThen[id]?.contains($0) == true } == true
+                        && stampsThen[id].map { FileStamp(of: url) == $0 } ?? false
                 }
             }.value
             let toSave = items
@@ -627,9 +637,10 @@ final class AppModel {
                 // A6-M2): the folder's account id against each item's owner.
                 // A folder with no id yet (from before 1.8) learns it at its first update (D-92).
                 let existingKey = AccountFolderStore.key(existing.path)
-                let record = await self.accountFolders.all().first {
-                    AccountFolderStore.key($0.path) == existingKey && $0.account == account
-                }
+                // Under this name first, else under an earlier name of the account (I19-1).
+                let here = await self.accountFolders.all().filter { AccountFolderStore.key($0.path) == existingKey }
+                let userID = self.engines.currentID(of: account)
+                let record = here.first { $0.account == account } ?? here.first { $0.belongs(to: account, userID: userID) }
                 let folderID = await self.engines.folderAccountID(record, account: account)
                 var group = group
                 if let folderID {
@@ -733,7 +744,7 @@ final class AppModel {
                     switch event {
                     case let .started(id):
                         job.currentItem = items.first { $0.id == id }?.best?.url.lastPathComponent
-                    case let .finished(id, outcome, note):
+                    case let .finished(id, outcome, note, _):
                         switch outcome {
                         case .saved: job.saved += 1
                         case .duplicate: job.duplicates += 1
@@ -756,13 +767,15 @@ final class AppModel {
                     done.compactMapValues { outcome in outcome.url.flatMap { FileStamp(of: $0) } }
                 }.value
                 window?.savedStamps.merge(stamps) { _, new in new }
+                // The best each item had when the save was asked for stands for its file too (E22-2).
                 for item in batch.items where stamps[item.id] != nil {
-                    window?.savedVersions[item.id] = item.bestID
+                    if let best = item.bestID { window?.savedVersions[item.id, default: []].insert(best) }
                 }
                 if let accountFolder = batch.folder, let account = batch.account {
                     let keys = Set(batch.items.filter { done[$0.id]?.url != nil }.compactMap { $0.source.engine?.key })
                     if !keys.isEmpty {
-                        let record = await self.accountFolders.record(account: account, folder: accountFolder)
+                        let record = await self.accountFolders.record(account: account, folder: accountFolder,
+                                                                      userID: self.engines.currentID(of: account))
                         // What an earlier version remembered of the folder comes first (audit 4, C4-m1).
                         await self.engines.adoptEarlierMemory(of: record, account: account)
                         await self.accountFolders.addKeys(keys, to: record.id)

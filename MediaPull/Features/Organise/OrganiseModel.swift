@@ -958,7 +958,7 @@ final class OrganiseModel {
             }
             guard let self else { return }
             self.message = entry.failures.isEmpty
-                ? "\(plan.title): done. ⌘Z undoes it."
+                ? (["\(plan.title): done. ⌘Z undoes it."] + (entry.notes ?? []).prefix(3)).joined(separator: "\n")
                 : entry.failures.prefix(3).joined(separator: "\n")
             // A plan that changed nothing (its folder went away since the preview) leaves nothing to undo.
             if !entry.steps.isEmpty { self.window?.registerUndo(entry) }
@@ -1185,6 +1185,9 @@ final class OrganiseModel {
                     note = [note, "\(kept.posts) post\(kept.posts == 1 ? " was" : "s were") kept together."].compactMap { $0 }
                         .joined(separator: " ")
                 }
+            }
+            if kind == .date || kind == .event, let byFileDate = SortRules.fileDateNote(files) {
+                note = [note, byFileDate].compactMap { $0 }.joined(separator: " ")
             }
             if missing > 0, kind != .date, kind != .source, kind != .event {
                 note = [note, "\(missing) file\(missing == 1 ? " is" : "s are") not analysed yet and will go to Unsorted."]

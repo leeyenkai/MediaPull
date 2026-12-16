@@ -97,7 +97,7 @@ final class WindowModel: Identifiable, MediaGridOwner {
     /// while that file is still the one saved (D-138 (1)).
     @ObservationIgnored var savedStamps: [String: FileStamp] = [:]
     /// The version each of those was saved from: a later save skips the item only while that is still its best (D-139).
-    @ObservationIgnored var savedVersions: [String: String] = [:]
+    @ObservationIgnored var savedVersions: [String: Set<String>] = [:]
     var gridRevision = 0
     /// Thumbnail size in the Extracted grid, set by the zoom slider, pinch, ⌘+ and ⌘- (SPEC R-1001a).
     var cellSize: CGFloat = AppModel.shared.preferences.thumbnailSize {
@@ -187,6 +187,8 @@ final class WindowModel: Identifiable, MediaGridOwner {
     /// The image or video editor open in the Preview pane, so selecting another item does not discard its changes.
     @ObservationIgnored weak var activeEditor: (any UnsavedEditing)?
     @ObservationIgnored private var probing = Set<String>()
+    /// Grid checks still running or waiting to try again: cancelled when the page's items go (B21-4).
+    @ObservationIgnored private var probeTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var listenTask: Task<Void, Never>?
     @ObservationIgnored private var supportTask: Task<Void, Never>?
     @ObservationIgnored private var scrollTask: Task<Void, Never>?
@@ -223,6 +225,7 @@ final class WindowModel: Identifiable, MediaGridOwner {
     }
 
     deinit {
+        probeTasks.values.forEach { $0.cancel() }
         listenTask?.cancel()
         supportTask?.cancel()
         scrollTask?.cancel()
@@ -499,6 +502,8 @@ final class WindowModel: Identifiable, MediaGridOwner {
         libraryChecked.removeAll()
         selection.removeAll()
         probing.removeAll()
+        probeTasks.values.forEach { $0.cancel() }
+        probeTasks.removeAll()
     }
 
     func remove(_ ids: Set<String>) {
@@ -556,19 +561,32 @@ final class WindowModel: Identifiable, MediaGridOwner {
             }
             targets += others.prefix(4)
         }
-        for variant in targets where !probing.contains(variant.id) {
+        // Per item: a version another item holds too (a CDN rule's original) is checked once by the prober, and an item that
+        // came after still takes the answer (S16-4).
+        for variant in targets where !probing.contains(item.id + "\u{0}" + variant.id) {
             guard let scheme = variant.url.scheme, ["http", "https", "data"].contains(scheme) else { continue }
-            probing.insert(variant.id)
+            let key = item.id + "\u{0}" + variant.id
+            probing.insert(key)
             let context = requestContext(for: variant.url, item: item)
             let prober = app.prober
             let ingestor = ingestor
             let itemID = item.id
-            Task.detached(priority: .utility) {
-                let result = await prober.probe(variant, context: context)
+            let retries = Self.probeRetries
+            // A check answered for a while only is tried again later, a few times at most (B14-1); still unanswered after
+            // the last, the version is checked again the next time the item is looked at (B21-4).
+            probeTasks[key] = Task.detached(priority: .utility) { [weak self] in
+                let result = await prober.probe(variant, context: context, retryingAfter: retries)
+                guard !Task.isCancelled else { return }
                 await ingestor.apply(probe: result, itemID: itemID, variantID: variant.id)
+                await MainActor.run {
+                    self?.probeTasks[key] = nil
+                    if result.temporary { self?.probing.remove(key) }
+                }
             }
         }
     }
+
+    nonisolated static let probeRetries: [Duration] = [.seconds(30), .seconds(120), .seconds(600)]
 
     private func probeAllUnknown() {
         var count = 0
@@ -621,7 +639,10 @@ final class WindowModel: Identifiable, MediaGridOwner {
         switch event {
         case let .started(id): states[id] = .saving(nil)
         case let .progress(id, fraction): states[id] = .saving(fraction)
-        case let .finished(id, outcome, _):
+        case let .finished(id, outcome, _, variantID):
+            // The version the save measured and saved; the best the save was asked for is added when its batch ends (A17-4,
+            // B20-1, B21-2), never a version that turned up while it ran (E22-2).
+            if outcome.isSuccess { savedVersions[id] = Set([variantID].compactMap(\.self)) }
             switch outcome {
             case let .saved(url): states[id] = .saved(url)
             case let .duplicate(url): states[id] = .duplicate(url)
@@ -1268,10 +1289,19 @@ final class WindowModel: Identifiable, MediaGridOwner {
     func blobData(for items: [MediaItem]) async -> [String: Data] {
         var inline: [String: Data] = [:]
         for item in items {
-            guard let url = item.best?.url, url.scheme == "blob" else { continue }
-            if let data = await tab(showing: item.source.pageURL).readBlob(url) { inline[item.id] = data }
+            // The item's page-made version wherever it stands in the save's order, so a gone best falls back to it (S21-5).
+            guard let url = SavePipeline.attemptOrder(item).first(where: { $0.url.scheme == "blob" })?.url else { continue }
+            if let data = await readBlob(url, of: item) { inline[item.id] = data }
         }
         return inline
+    }
+
+    /// A `blob:` address read in the frame its item came from: a page-made picture inside another site's frame can be
+    /// read only there (S18-1).
+    func readBlob(_ url: URL, of item: MediaItem) async -> Data? {
+        let web = item.source.web
+        let frame = web?.isMainFrame == false ? web?.frameURL : nil
+        return await tab(showing: item.source.pageURL).readBlob(url, frameURL: frame)
     }
 
     /// Writes one item where Finder asked, after downloading and converting it (SPEC R-1801).
@@ -1326,7 +1356,7 @@ final class WindowModel: Identifiable, MediaGridOwner {
         // library by its key is not: an address, a highlight's cover or a profile picture keeps its key when its picture
         // changes (I18-1, I20-1; D-157 (2) replaces D-156 (2)).
         let pulled = item.source.engine != nil && { if case .saved = states[item.id] { true } else { false } }()
-        if let saved = states[item.id]?.savedURL, savedVersions[item.id] == item.bestID || pulled,
+        if let saved = states[item.id]?.savedURL, item.bestID.map { savedVersions[item.id]?.contains($0) == true } == true || pulled,
            FileManager.default.fileExists(atPath: saved.path)
         {
             return saved
@@ -1334,9 +1364,28 @@ final class WindowModel: Identifiable, MediaGridOwner {
         if let local = item.variants.first(where: { $0.url.isFileURL && FileManager.default.fileExists(atPath: $0.url.path) }) {
             return local.url
         }
-        let candidates = SavePipeline.attemptOrder(item).filter { $0.url.scheme == "https" || $0.url.scheme == "http" }
-        guard let variant = candidates.first else { return nil }
+        // An inline or page-made picture is written from its own bytes, never passed over for the page's spacer (S20-1).
+        guard let variant = SavePipeline.previewVariant(item) else { return nil }
         let folder = Self.previewCache
+        let scheme = variant.url.scheme?.lowercased() ?? ""
+        if scheme == "data" || scheme == "blob" {
+            let read = scheme == "blob" ? await readBlob(variant.url, of: item) : nil
+            let address = variant.url, name = ShortHash.of(variant.id)
+            return await Task.detached(priority: .userInitiated) { () -> URL? in
+                guard let data = read ?? SavePipeline.decodeDataURI(address.absoluteString), !data.isEmpty,
+                      let format = Sniffer.sniff(data).format
+                else { return nil }
+                let file = folder.appendingPathComponent(name + "." + format.fileExtension)
+                do {
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                    try data.write(to: file, options: .atomic)
+                    return file
+                } catch {
+                    return nil
+                }
+            }.value
+        }
+        guard scheme == "https" || scheme == "http" else { return nil }
         let ext = variant.format?.fileExtension ?? (variant.url.pathExtension.isEmpty ? "jpg" : variant.url.pathExtension)
         let file = folder.appendingPathComponent(ShortHash.of(variant.id) + "." + ext)
         if FileManager.default.fileExists(atPath: file.path) { return file }

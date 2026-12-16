@@ -64,6 +64,14 @@ public struct JournalEntry: Codable, Sendable, Identifiable, Hashable {
     /// Each of those members' file number then (lowercased name to number): a file of the stem passes only while it is
     /// that same file (audit 2026-12-15-9, F9-2). Nil for older journals.
     public var shotIdentities: [String: String]?
+    /// The shots of each moved or trashed item's name beside it when the change was made (a photo, RAW or clip of its stem
+    /// in its folder; lowercased path to identity): Undo and Redo never count one as another photo while it is that same
+    /// file, as for a Replace's shots (audit 2026-12-16-18, A18-3). Nil for older journals.
+    public var besideShots: [String: String]?
+    /// What a run did that the person should know, though nothing failed: a name taken since that got a free one (F22-1).
+    public var notes: [String]?
+    /// Folders copied without their files' post identity (F20-2): Redo copies them so again.
+    public var withoutIdentity: Set<String>?
 
     /// Media files moved or copied, for the history list.
     public var fileCount: Int {
@@ -252,7 +260,10 @@ public actor OperationJournal {
         // own has already gone with its lead.
         let units = UnitFiles()
         var carried = Set<String>()
-        for move in plan.moves {
+        shotsByStem = [:]
+        var names = PlacedNames()
+        for planned in plan.moves {
+            var move = planned
             if Task.isCancelled {
                 break
             }
@@ -262,10 +273,52 @@ public actor OperationJournal {
             }
             do {
                 try makeMissingFolders(move.destination.deletingLastPathComponent(), allowed: allowed, entry: &entry)
-                let companions = units.companionMoves(of: move.source, to: move.destination)
+                var companions = units.companionMoves(of: move.source, to: move.destination)
                 try Self.refuseLockedUnit(move.source, companions.map(\.from))
+                // A swap's second step is never left under its hidden name: when its name, or a companion's, is taken by
+                // now (another shot of the stem, or any file at the very name), it takes a free name, as Redo does (F21-2,
+                // B22-4).
+                var refused: Error?
+                do {
+                    try names.refuseTaken(move, companions: companions)
+                } catch {
+                    refused = error
+                }
+                let temporary = Self.isTemporary(move.source.path)
+                if let refused, !temporary { throw refused }
+                let atName = ([(move.source, move.destination)] + companions.map { ($0.from, $0.to) }).contains { from, to in
+                    fm.fileExists(atPath: to.path) && !Self.sameFile(from.path, to.path)
+                }
+                if temporary, refused != nil || atName {
+                    let wanted = move.destination
+                    let stem = wanted.deletingPathExtension().lastPathComponent, ext = wanted.pathExtension
+                    var number = 2
+                    while true {
+                        let name = "\(stem) \(number)" + (ext.isEmpty ? "" : ".\(ext)")
+                        let free = PlannedMove(source: move.source, destination: wanted.deletingLastPathComponent()
+                            .appendingPathComponent(name), kind: move.kind)
+                        let freeCompanions = units.companionMoves(of: free.source, to: free.destination)
+                        // Never beside another file's metadata file either, as `freeDestination` keeps (A23-1).
+                        let sidecar = Sidecar.sidecarURL(for: free.destination)
+                        if !fm.fileExists(atPath: free.destination.path),
+                           !freeCompanions.contains(where: { fm.fileExists(atPath: $0.to.path) }),
+                           !fm.fileExists(atPath: sidecar.path) || freeCompanions.contains(where: { $0.to == sidecar }),
+                           (try? names.refuseTaken(free, companions: freeCompanions)) != nil
+                        {
+                            (move, companions) = (free, freeCompanions)
+                            break
+                        }
+                        number += 1
+                        if number > 999 { throw refused ?? CocoaError(.fileWriteFileExists) }
+                    }
+                    entry.notes = (entry.notes ?? []) + ["\(wanted.lastPathComponent) was taken since, so it was given the name "
+                        + "\(move.destination.lastPathComponent)."]
+                }
                 switch move.kind {
                 case .move:
+                    for file in [move.source] + companions.map(\.from) {
+                        noteShotsBeside(file, in: &entry)
+                    }
                     try moveItem(move.source, to: move.destination, entry: &entry)
                     for companion in companions {
                         try moveItem(companion.from, to: companion.to, entry: &entry)
@@ -273,8 +326,8 @@ public actor OperationJournal {
                     }
                     units.forget(move.source.deletingLastPathComponent())
                 case .clone:
-                    try cloneItem(move.source, to: move.destination, entry: &entry)
                     let within = plan.accountFolders.first { Self.inside(move.source, $0) && Self.inside(move.destination, $0) }
+                    try cloneItem(move.source, to: move.destination, withoutIdentity: within != nil, entry: &entry)
                     for companion in companions {
                         if within != nil, companion.from.pathExtension.lowercased() == "json" {
                             try copyWithoutIdentity(companion.from, to: companion.to, entry: &entry)
@@ -285,6 +338,7 @@ public actor OperationJournal {
                     }
                 }
                 units.forget(move.destination.deletingLastPathComponent())
+                names.placed(move, companions: companions)
                 carried.formUnion(companions.map(\.from.standardizedFileURL.path))
             } catch {
                 entry.failures.append("\(move.source.lastPathComponent): \(error.localizedDescription)")
@@ -302,6 +356,9 @@ public actor OperationJournal {
             do {
                 let companions = units.companions(of: item)
                 try Self.refuseLockedUnit(item, companions)
+                for file in [item] + companions {
+                    noteShotsBeside(file, in: &entry)
+                }
                 try trashItem(item, entry: &entry)
                 for companion in companions {
                     try trashItem(companion, entry: &entry)
@@ -352,7 +409,9 @@ public actor OperationJournal {
         try fm.moveItem(at: from, to: to)
         // A folder listed during this Undo or Redo has a new name in it now (audit 2026-11-21-8, A8-1).
         listings[to.deletingLastPathComponent().path] = nil
-        let values = try? to.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isDirectoryKey])
+        // Read afresh: `to` may be the URL of the file that had the name before, with its values kept (a Replace).
+        let values = try? URL(fileURLWithPath: to.path)
+            .resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isDirectoryKey])
         let isFolder = values?.isDirectory == true
         entry.steps.append(.move(from: from.path, to: to.path, size: isFolder ? nil : values?.fileSize.map(Int64.init),
                                  modified: isFolder ? nil : values?.contentModificationDate))
@@ -381,7 +440,7 @@ public actor OperationJournal {
     /// again by Redo is a new file: the identity it replaces is remembered as it, so later changes that rely on it still
     /// find it (audit 11, B11-M2).
     func note(_ path: String, at current: String? = nil, in entry: inout JournalEntry) {
-        guard let identity = AccountFolderRecord.number(of: URL(fileURLWithPath: current ?? path)) else { return }
+        guard let identity = FileOps.identity(of: URL(fileURLWithPath: current ?? path)) else { return }
         // In place: copying the table for every step made large changes slow in proportion to their square (audit 14,
         // B14-m6).
         if entry.identities == nil { entry.identities = [:] }
@@ -392,13 +451,7 @@ public actor OperationJournal {
     func noteRemade(_ path: String, in entry: inout JournalEntry) {
         let old = entry.identities?[path]
         note(path, in: &entry)
-        if let old, let new = entry.identities?[path], old != new {
-            loadRemade()
-            if remade[old] == nil { remadeOrder.append(old) }
-            remade[old] = new
-            remadeDates[old] = Date()
-            remadeChanged = true
-        }
+        if let old, let new = entry.identities?[path] { remember(old, new) }
     }
 
     /// A file written again in place (a metadata edit, R-4503): its new identity stands for the one it had, so earlier
@@ -406,12 +459,23 @@ public actor OperationJournal {
     func noteReplaced(_ path: String, was old: String?, in entry: inout JournalEntry) {
         note(path, in: &entry)
         guard let old, let new = entry.identities?[path], old != new else { return }
+        remember(old, new)
+    }
+
+    /// `new` stands for `old` from now on: a file MediaPull wrote again, or (`shot`) an editor Replace that kept the name, which
+    /// only the shots a change recorded follow (F19-1): moves and copies never follow a file replaced since (D-93).
+    func remember(_ old: String, _ new: String, shot: Bool = false) {
+        guard old != new else { return }
         loadRemade()
-        if remade[old] == nil { remadeOrder.append(old) }
-        remade[old] = new
-        remadeDates[old] = Date()
+        let key = shot ? Self.replacedMark + old : old
+        if remade[key] == nil { remadeOrder.append(key) }
+        remade[key] = new
+        remadeDates[key] = Date()
         remadeChanged = true
     }
+
+    /// Marks a pair `remember` keeps for shots only.
+    static let replacedMark = "replaced:"
 
     /// The map outlives the session: History's Redo can run after a relaunch (audit 14, B14-M1). Pairs are kept in the
     /// order they were made, with when, and go with the journals they serve (audit 15, B15-m2, B15-m7).
@@ -548,6 +612,8 @@ public actor OperationJournal {
     var onReplaced: (@Sendable (RewrittenFile) -> Void)?
     /// Folder listings during one Undo or Redo, so a step does not list its folder again (A5-5).
     var listings: [String: [String]] = [:]
+    /// Shots by lowercased stem in each folder, listed once while a change is made (`noteShotsBeside`).
+    var shotsByStem: [String: [String: [String]]] = [:]
 
     func listing(of folder: URL) -> [String] {
         if let names = listings[folder.path] { return names }
@@ -558,17 +624,30 @@ public actor OperationJournal {
 
     /// Whether the file or folder at `path` is the one the change noted there. A path with nothing noted (older journals,
     /// volumes without a UUID) is taken as it is.
-    func isSame(_ path: String, in entry: JournalEntry) -> Bool {
+    /// `byNumber`: by file number alone, for a metadata step, which compares the values themselves (R-4505).
+    func isSame(_ path: String, in entry: JournalEntry, byNumber: Bool = false) -> Bool {
         guard fm.fileExists(atPath: path) else { return false }
+        guard let noted = entry.identities?[path], let now = FileOps.identity(of: URL(fileURLWithPath: path)) else { return true }
+        return follows(noted, to: now, byNumber: byNumber)
+    }
+
+    /// Whether the file recorded as `noted` is `now`, itself or through MediaPull's own rewrites of it; `shot`: also through
+    /// an editor Replace that kept its name, for the shots a change recorded (F19-1).
+    func follows(_ noted: String, to now: String, byNumber: Bool = false, shot: Bool = false) -> Bool {
         loadRemade()
-        guard var noted = entry.identities?[path], let now = AccountFolderRecord.number(of: URL(fileURLWithPath: path)) else {
-            return true
-        }
+        var noted = noted
         var seen = Set<String>()
-        while noted != now, let next = remade[noted], seen.insert(noted).inserted {
+        while !FileOps.matches(noted, now, byNumber: byNumber), seen.insert(noted).inserted, let next = remadeAfter(noted, shot: shot) {
             noted = next
         }
-        return noted == now
+        return FileOps.matches(noted, now, byNumber: byNumber)
+    }
+
+    private func remadeAfter(_ noted: String, shot: Bool) -> String? {
+        if let next = remade[noted] ?? (shot ? remade[Self.replacedMark + noted] : nil) { return next }
+        // Recorded by number alone by an earlier build: followed by number, as it was then.
+        guard !noted.contains("#") else { return nil }
+        return remade.first { !$0.key.hasPrefix(Self.replacedMark) && FileOps.number($0.key) == noted }?.value
     }
 
     /// Whether another shot now holds the name `path` would take (a photo, clip or RAW of that stem, any case), not
@@ -576,7 +655,8 @@ public actor OperationJournal {
     /// has put back: then Undo, Redo or putting back from the Trash leaves the item where it is, as for a taken name
     /// (D-93, D-120, audit 2026-11-21-10, A10-4). A name is taken by a stem, so a unit's clip, a file's `.xmp` and a
     /// photo of the name can never be put beside another shot (round 14, A14-1, A14-3).
-    func anotherShot(at path: String, current: String?, onlyItself: Bool = false) -> Bool {
+    /// A shot the change found beside the item's name when it was made, still that file, is never another photo (A18-3).
+    func anotherShot(at path: String, current: String?, onlyItself: Bool = false, entry: JournalEntry) -> Bool {
         let target = URL(fileURLWithPath: path)
         guard MediaUnits.takesPartInUnits(target.lastPathComponent), !Self.isTemporary(path) else { return false }
         let folder = target.deletingLastPathComponent()
@@ -590,15 +670,49 @@ public actor OperationJournal {
         let standardFolder = folder.standardizedFileURL.path
         leaving += restored.filter { ($0 as NSString).deletingLastPathComponent == standardFolder }
             .map { ($0 as NSString).lastPathComponent }
-        return FolderOperations.shotStems(in: folder, leaving: leaving, isFile: true, editFiles: false).contains(stem)
+        let skip = Set(leaving.map { $0.lowercased() })
+        return ((try? fm.contentsOfDirectory(atPath: folder.path)) ?? []).contains { name in
+            guard !name.hasPrefix("."), !skip.contains(name.lowercased()), Self.isShot(name),
+                  (name as NSString).deletingPathExtension.lowercased() == stem else { return false }
+            let path = standardFolder + "/" + name
+            guard let noted = entry.besideShots?[path.lowercased()], let now = FileOps.identity(of: URL(fileURLWithPath: path)) else {
+                return true
+            }
+            return !follows(noted, to: now, shot: true)
+        }
+    }
+
+    /// A photo, RAW file or clip: what holds a name as a shot (not an edit file, D-151 (7)).
+    static func isShot(_ name: String) -> Bool {
+        MediaUnits.takesPartInUnits(name) && !isEditFile(name)
+    }
+
+    /// Records the shots of `item`'s name beside it, before the change takes it away (A18-3). Each folder is listed once
+    /// per change.
+    func noteShotsBeside(_ item: URL, in entry: inout JournalEntry) {
+        let name = item.lastPathComponent
+        guard Self.isShot(name), !Self.isTemporary(item.path) else { return }
+        let folder = item.deletingLastPathComponent().standardizedFileURL.path
+        if shotsByStem[folder] == nil {
+            let names = (try? fm.contentsOfDirectory(atPath: folder)) ?? []
+            shotsByStem[folder] = Dictionary(grouping: names.filter { !$0.hasPrefix(".") && Self.isShot($0) }) {
+                ($0 as NSString).deletingPathExtension.lowercased()
+            }
+        }
+        for other in shotsByStem[folder]?[(name as NSString).deletingPathExtension.lowercased()] ?? []
+            where other.lowercased() != name.lowercased()
+        {
+            let path = folder + "/" + other
+            guard let identity = FileOps.identity(of: URL(fileURLWithPath: path)) else { continue }
+            if entry.besideShots == nil { entry.besideShots = [:] }
+            entry.besideShots![path.lowercased()] = identity
+        }
     }
 
     /// Whether the file at `path` is the one the change noted there only through MediaPull's own rewrites of it.
     func rewrittenByMediaPull(_ path: String, in entry: JournalEntry) -> Bool {
-        guard let noted = entry.identities?[path], let now = AccountFolderRecord.number(of: URL(fileURLWithPath: path)) else {
-            return false
-        }
-        return noted != now && isSame(path, in: entry)
+        guard let noted = entry.identities?[path], let now = FileOps.identity(of: URL(fileURLWithPath: path)) else { return false }
+        return !FileOps.matches(noted, now) && isSame(path, in: entry)
     }
 
     /// Creates a destination folder that is not there (deleted after the preview) and journals each folder it makes, so
@@ -643,9 +757,14 @@ public actor OperationJournal {
         try FileOps.writeNew(data, to: to)
         entry.steps.append(.clone(from: from.path, to: to.path, files: Self.stamps(of: to)))
         noteRemade(to.path, in: &entry)
+        if entry.withoutIdentity == nil { entry.withoutIdentity = [] }
+        entry.withoutIdentity?.insert(to.path)
     }
 
-    func cloneItem(_ from: URL, to: URL, entry: inout JournalEntry) throws {
+    /// `withoutIdentity`: a folder copied inside the account folder that holds it, whose files' metadata files drop the keys
+    /// that make them items of a post, as a file's copy does (R-4209, audit 2026-12-16-20, F20-2). Their new contents are
+    /// in the copy's record, so Undo takes them back with it, and Redo makes them so again.
+    func cloneItem(_ from: URL, to: URL, withoutIdentity: Bool = false, entry: inout JournalEntry) throws {
         // COPYFILE_CLONE makes an APFS clone where the volume supports it, and a full copy elsewhere.
         let existed = fm.fileExists(atPath: to.path)
         // Never into an item that took the name since the plan was made: a folder would be copied inside it, and Undo would
@@ -662,6 +781,14 @@ public actor OperationJournal {
             // A copy that failed part-way (a full disk) is not journaled, so undo could never remove what it left.
             try? fm.removeItem(at: to)
             throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: to.path])
+        }
+        if withoutIdentity, Self.isFolder(to) {
+            do { try Self.dropIdentities(in: to) } catch {
+                try? fm.removeItem(at: to)
+                throw error
+            }
+            if entry.withoutIdentity == nil { entry.withoutIdentity = [] }
+            entry.withoutIdentity?.insert(to.path)
         }
         entry.steps.append(.clone(from: from.path, to: to.path, files: Self.stamps(of: to)))
         noteRemade(to.path, in: &entry)
@@ -681,6 +808,20 @@ public actor OperationJournal {
         }
         // The folder it went into, so Redo never copies into another folder of that name (audit 10, B10-m5, C10-m1).
         note(to.deletingLastPathComponent().path, in: &entry)
+    }
+
+    /// Every metadata file of a media file in `folder`, at any depth, without the keys that make it an item of a post.
+    static func dropIdentities(in folder: URL) throws {
+        let fm = FileManager.default
+        guard let walker = fm.enumerator(at: folder, includingPropertiesForKeys: nil) else { return }
+        while let file = walker.nextObject() as? URL {
+            guard file.pathExtension.lowercased() == "json" else { continue }
+            let media = file.deletingPathExtension()
+            guard fm.fileExists(atPath: media.path), !isFolder(media),
+                  let data = try FileOps.metadata(of: media, applying: .init(values: [:], isCopy: true)),
+                  data != (try? Data(contentsOf: file)) else { continue }
+            try data.write(to: file, options: .atomic)
+        }
     }
 
     /// Size and date of a file, or of every file inside a folder (relative paths); nil when it cannot be read.
@@ -952,6 +1093,9 @@ public actor OperationJournal {
             report.skipped.append(refusal)
             return report
         }
+        let keptName = park ? Self.keptName(entry) : nil
+        let editWas = keptName.flatMap { FileOps.identity(of: URL(fileURLWithPath: $0)) }
+        defer { followShot(at: keptName, was: editWas) }
         var left: [[JournalStep]] = []
         var undoneUnits: [[JournalStep]] = []
         fallbacks = [:]
@@ -1071,6 +1215,9 @@ public actor OperationJournal {
         }
         // A Replace's edit comes back from the Trash first; without it the original is never trashed again.
         guard unparkEdits(&entry, report: &report) else { return report }
+        let keptName = Self.keptName(entry)
+        let originalWas = keptName.flatMap { FileOps.identity(of: URL(fileURLWithPath: $0)) }
+        defer { followShot(at: keptName, was: originalWas) }
         let unchanged = entry
         let before = entry.steps.count
         let units = Self.units(steps, companions: entry.companions)
@@ -1190,7 +1337,7 @@ public actor OperationJournal {
                 // pass; never for a new name (B18-1).
                 // Worked out only for the edit's own step: every other move of a large change skips it (A20-2).
                 let ownShot = Self.isTemporary(from) && (Self.replaceKeptStem(entry) || Self.keptStem(entry) && keptShot(entry))
-                let shotThere = !companion && !ownShot && anotherShot(at: to, current: from)
+                let shotThere = !companion && !ownShot && anotherShot(at: to, current: from, entry: entry)
                 if shotThere, !Self.isTemporary(from) {
                     report.skipped.append("\(target.lastPathComponent): another photo now has that name")
                     return false
@@ -1225,12 +1372,18 @@ public actor OperationJournal {
                     return false
                 }
                 // As for a move: never beside another shot of its name (A11-3).
-                if !companion, anotherShot(at: to, current: nil) {
+                if !companion, anotherShot(at: to, current: nil, entry: entry) {
                     report.skipped.append("\(URL(fileURLWithPath: to).lastPathComponent): another photo now has that name")
                     return false
                 }
                 if !fm.fileExists(atPath: folder.path) { try makeMissingFolders(folder, allowed: allowed, entry: &entry) }
-                try cloneItem(URL(fileURLWithPath: from), to: URL(fileURLWithPath: to), entry: &entry)
+                // A copy made without its post identity is made so again (F20-2).
+                let withoutIdentity = entry.withoutIdentity?.contains(to) == true
+                if withoutIdentity, !Self.isFolder(URL(fileURLWithPath: from)) {
+                    try copyWithoutIdentity(URL(fileURLWithPath: from), to: URL(fileURLWithPath: to), entry: &entry)
+                } else {
+                    try cloneItem(URL(fileURLWithPath: from), to: URL(fileURLWithPath: to), withoutIdentity: withoutIdentity, entry: &entry)
+                }
                 if !companion { report.restored += 1 }
                 report.done += 1
                 return true
@@ -1370,7 +1523,7 @@ public actor OperationJournal {
             }
             var back = URL(fileURLWithPath: from)
             // An item under a temporary name is never left hidden: it takes a free name below instead.
-            let shotThere = !companion && anotherShot(at: from, current: to)
+            let shotThere = !companion && anotherShot(at: from, current: to, entry: entry)
             if shotThere, !Self.isTemporary(to) {
                 report.skipped.append("\(dest.lastPathComponent) was left where it is: another photo now has its old name")
                 return false
@@ -1482,7 +1635,7 @@ public actor OperationJournal {
             }
             // The original of a Replace goes back to its own place in its shot: whether its name is free is settled by
             // `replaceUndoRefusal` (A11-2).
-            if !companion, !keptShot(entry), anotherShot(at: original, current: nil) {
+            if !companion, !keptShot(entry), anotherShot(at: original, current: nil, entry: entry) {
                 report.skipped.append("\(name) was left in the Trash: another photo now has its name")
                 return false
             }
@@ -1541,8 +1694,10 @@ public actor OperationJournal {
             }
         let members = unitOthers.map { original.deletingLastPathComponent().appendingPathComponent($0) }
         entry.shotIdentities = Dictionary((members + present).compactMap { member in
-            AccountFolderRecord.number(of: member).map { (member.lastPathComponent.lowercased(), $0) }
+            FileOps.identity(of: member).map { (member.lastPathComponent.lowercased(), $0) }
         }, uniquingKeysWith: { first, _ in first })
+        shotsByStem = [:]
+        noteShotsBeside(original, in: &entry)
         // Recorded before anything moves, so a crash part way is found and taken back at launch.
         guard save(entry) else {
             let message = "The undo record could not be saved, so nothing was changed."
@@ -1569,11 +1724,13 @@ public actor OperationJournal {
         }
         do {
             let sidecar = MediaFiles.companion(of: original)
+            let was = FileOps.identity(of: original)
             try trashItem(original, entry: &entry)
             if let sidecar { try trashItem(sidecar, entry: &entry) }
             if failsAfterTrash { throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: "Stopped for a test."]) }
             let target = FileOps.freeName(for: wanted, replacing: original)
             try moveItemExclusive(hidden, to: target, entry: &entry)
+            followShot(at: original.path, was: was)
             // Saved after each step, so a crash between them leaves a record Undo can take back whole (R1-m1).
             save(entry)
             if metadata != nil { try moveItemExclusive(hiddenMetadata, to: Sidecar.sidecarURL(for: target), entry: &entry) }
@@ -1593,7 +1750,8 @@ public actor OperationJournal {
     /// As `moveItem`, but never over a file another change put at `to` meanwhile.
     func moveItemExclusive(_ from: URL, to: URL, entry: inout JournalEntry) throws {
         try FileOps.renameExclusive(from, to: to)
-        let values = try? to.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        // Read afresh: `to` may be the original's own URL, which kept the original's size and date (F19-1).
+        let values = try? URL(fileURLWithPath: to.path).resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
         entry.steps.append(.move(from: from.path, to: to.path, size: values?.fileSize.map(Int64.init),
                                  modified: values?.contentModificationDate))
         note(to.path, in: &entry)
@@ -1678,6 +1836,28 @@ public actor OperationJournal {
         return keptStem(entry)
     }
 
+    /// The original's path, when a Replace put its edit under the original's own name.
+    static func keptName(_ entry: JournalEntry) -> String? {
+        let all = entry.steps + (entry.undoneSteps ?? [])
+        let original = all.lazy.compactMap { step -> String? in
+            if case let .trash(original, _) = step, !original.hasSuffix(".json") { original } else { nil }
+        }.first
+        let placed = all.lazy.compactMap { step -> String? in
+            if case let .move(from, to, _, _) = step, isTemporary(from), !from.hasSuffix(".json") { to } else { nil }
+        }.first
+        guard entry.edits != nil, let original, let placed,
+              OrganisePlan.key(URL(fileURLWithPath: original)) == OrganisePlan.key(URL(fileURLWithPath: placed)) else { return nil }
+        return original
+    }
+
+    /// A Replace that kept the name put the file now at `path` in the place of the one that was (`was`): the shots other
+    /// changes recorded follow it, and back again on Undo (F19-1's Undo half). A file left as it was changes nothing.
+    func followShot(at path: String?, was: String?) {
+        guard let path, let was, let now = FileOps.identity(of: URL(fileURLWithPath: path)) else { return }
+        remember(was, now, shot: true)
+        saveRemade()
+    }
+
     /// Whether the edit took its original's name stem.
     static func keptStem(_ entry: JournalEntry) -> Bool {
         let all = entry.steps + (entry.undoneSteps ?? [])
@@ -1716,15 +1896,9 @@ public actor OperationJournal {
             let path = folder.appendingPathComponent(name).path
             if mine.contains(path.lowercased()) || Self.isEditFile(name) { continue }
             guard fm.fileExists(atPath: path) else { continue }
-            // Followed through files a Redo made again, as `isSame` does (audit 2026-12-16-13, F13-1).
-            guard var noted = identities[name.lowercased()], let now = AccountFolderRecord.number(of: URL(fileURLWithPath: path))
-            else { return false }
-            loadRemade()
-            var seen = Set<String>()
-            while noted != now, let next = remade[noted], seen.insert(noted).inserted {
-                noted = next
-            }
-            guard noted == now else { return false }
+            // Through MediaPull's rewrites and a same-name Replace of it (F13-1, F19-1).
+            guard let noted = identities[name.lowercased()], let now = FileOps.identity(of: URL(fileURLWithPath: path)),
+                  follows(noted, to: now, shot: true) else { return false }
         }
         return true
     }
@@ -1765,7 +1939,7 @@ public actor OperationJournal {
         }
         // The same judgement as the step's (`anotherShot` with nothing of the stem left aside but the edit itself), or the
         // step would refuse the original once the edit had gone to the Trash (round 16, F16-1).
-        if !keptShot(entry), anotherShot(at: trash.original, current: placed, onlyItself: true) {
+        if !keptShot(entry), anotherShot(at: trash.original, current: placed, onlyItself: true, entry: entry) {
             return "Another photo has the name of “\(name)” now, so the edit was left in place."
         }
         return nil
@@ -1818,5 +1992,55 @@ public actor OperationJournal {
         }
         entry.parked = nil
         return true
+    }
+}
+
+/// The shots in each folder a plan puts files into, kept as it runs: a name another shot took since the preview (two
+/// changes at once) is refused, never joined, as `FolderOperations.freeDestination` refuses it when planning, the unit's
+/// other names and a metadata file of the name included (audit 2026-12-16-16, F16-2).
+struct PlacedNames {
+    private var stems: [String: [String: Set<String>]] = [:]
+
+    private mutating func shots(in folder: String) -> [String: Set<String>] {
+        if let known = stems[folder] { return known }
+        var found: [String: Set<String>] = [:]
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? [] where Self.counts(name) {
+            found[Self.stem(name), default: []].insert(name.lowercased())
+        }
+        stems[folder] = found
+        return found
+    }
+
+    private static func counts(_ name: String) -> Bool { !name.hasPrefix(".") && MediaUnits.takesPartInUnits(name) }
+    private static func stem(_ name: String) -> String { (name as NSString).deletingPathExtension.lowercased() }
+    private static func folder(_ url: URL) -> String { url.deletingLastPathComponent().standardizedFileURL.path }
+
+    mutating func refuseTaken(_ move: PlannedMove, companions: [(from: URL, to: URL)]) throws {
+        let destination = move.destination, name = destination.lastPathComponent
+        guard Self.counts(name), !OperationJournal.isFolder(move.source) else { return }
+        let folder = Self.folder(destination)
+        // The item's own files, where it is renamed in its folder.
+        let own = Set(([move.source] + companions.map(\.from)).filter { Self.folder($0) == folder }
+            .map { $0.lastPathComponent.lowercased() })
+        let fm = FileManager.default
+        let sidecar = Sidecar.sidecarURL(for: destination)
+        let taken = !(shots(in: folder)[Self.stem(name)] ?? []).subtracting(own).isEmpty
+            || companions.contains { fm.fileExists(atPath: $0.to.path) && !OperationJournal.sameFile($0.from.path, $0.to.path) }
+            || fm.fileExists(atPath: sidecar.path) && !own.contains(sidecar.lastPathComponent.lowercased())
+        guard taken else { return }
+        throw CocoaError(.fileWriteFileExists, userInfo: [NSLocalizedDescriptionKey:
+            "another photo now has the name “\(name)”, so it was left as it is."])
+    }
+
+    /// After a planned item and its unit's files went to their places.
+    mutating func placed(_ move: PlannedMove, companions: [(from: URL, to: URL)]) {
+        for (from, to) in [(move.source, move.destination)] + companions.map({ ($0.from, $0.to) }) {
+            if move.kind == .move, Self.counts(from.lastPathComponent) {
+                stems[Self.folder(from)]?[Self.stem(from.lastPathComponent)]?.remove(from.lastPathComponent.lowercased())
+            }
+            if Self.counts(to.lastPathComponent), stems[Self.folder(to)] != nil {
+                stems[Self.folder(to), default: [:]][Self.stem(to.lastPathComponent), default: []].insert(to.lastPathComponent.lowercased())
+            }
+        }
     }
 }

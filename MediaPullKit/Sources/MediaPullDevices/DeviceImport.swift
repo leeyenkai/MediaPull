@@ -89,19 +89,22 @@ public actor ImportedIndex {
     struct Stored: Codable {
         var device: String
         var keys: [String]
-        /// Version 2: where each imported file was placed, with its size and checksum. Devices are only read (R-4107), so
-        /// nothing reads these yet (round 19, B19).
+        /// Version 2: where each imported file was placed, with its size (and, in records made before round 19, its
+        /// checksum, which nothing read: B19).
         var placed: [String: Placed]?
         /// Version 3: the Mac's offset from UTC, in seconds, at each name key's date when it was imported, so a file read
         /// later in another time zone is matched by that change only (D-137). Records from before have none.
         var offsets: [String: Int]?
     }
 
-    /// A placed copy: a reference that follows it through moves and renames on its volume, its size and checksum.
+    /// A placed copy: a reference that follows it through moves and renames on its volume, and its size. Copies are not
+    /// hashed: devices are only read (R-4107), so nothing is ever deleted from one on the strength of a checksum (B19).
     public struct Placed: Codable, Sendable, Equatable {
         public var reference: String
         public var size: Int64
-        public var sha256: String
+        /// Written empty since round 19 (nothing hashes copies), so a record still reads in 1.9.2, which needs the key
+        /// (E23-2); records made before hold a checksum.
+        public var sha256: String?
     }
 
     public nonisolated let url: URL
@@ -151,10 +154,9 @@ public actor ImportedIndex {
     /// Saved every 20 files and at the end, so a stop part way loses at most a few (the destination check covers those).
     public func record(_ key: String, placedAt url: URL? = nil) {
         if let url, let reference = OperationJournal.reference(url.path),
-           let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value,
-           let sha = try? Self.sha256(of: url)
+           let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value
         {
-            placed[key] = Placed(reference: reference, size: size, sha256: sha)
+            placed[key] = Placed(reference: reference, size: size, sha256: "")
         }
         if key.hasPrefix("n:"), let bar = key.lastIndex(of: "|"), let seconds = Int(key[key.index(after: bar)...]) {
             offsets[key] = TimeZone.current.secondsFromGMT(for: Date(timeIntervalSince1970: TimeInterval(seconds)))
@@ -171,17 +173,6 @@ public actor ImportedIndex {
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         // lint:allow silent-write the record is MediaPull's own; without it Import New still skips files in the destination
         try? data.write(to: url, options: .atomic)
-    }
-
-    /// The file's SHA-256, read a megabyte at a time.
-    static func sha256(of url: URL) throws -> String {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        var hasher = SHA256()
-        while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty {
-            hasher.update(data: chunk)
-        }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     public func forget() {

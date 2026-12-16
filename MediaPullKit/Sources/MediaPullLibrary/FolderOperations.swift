@@ -507,7 +507,9 @@ public enum FolderOperations {
         }.map {
             shotKey($0.file.deletingLastPathComponent(), $0.file.deletingPathExtension().lastPathComponent)
         })
-        // A unit's other files take the same new name (R-4206), so theirs must be free too.
+        // A unit's other files take the same new name (R-4206), so theirs must be free too: every member, edit file and
+        // metadata file (A15-4). A name a file of this rename gives up is free, as they all go through temporary names.
+        let leaving = Set(files.flatMap { [$0] + units.companions(of: $0) }.map(OrganisePlan.key))
         func free(_ url: URL, alsoFree suffixes: [String]) -> Bool {
             let key = OrganisePlan.key(url)
             guard !chosen.contains(key) else { return false }
@@ -515,9 +517,12 @@ public enum FolderOperations {
             if MediaUnits.takesPartInUnits(url.lastPathComponent) {
                 guard !otherShots(folder).contains(stem.lowercased()), !chosenShots.contains(shotKey(folder, stem)) else { return false }
             }
-            if vacated.contains(key) { return true }
+            let others = suffixes.map { folder.appendingPathComponent(stem + $0) }
+            if vacated.contains(key) {
+                return others.allSatisfy { !fm.fileExists(atPath: $0.path) || leaving.contains(OrganisePlan.key($0)) }
+            }
             return !fm.fileExists(atPath: url.path) && !fm.fileExists(atPath: Sidecar.sidecarURL(for: url).path)
-                && suffixes.allSatisfy { !fm.fileExists(atPath: folder.appendingPathComponent(stem + $0).path) }
+                && others.allSatisfy { !fm.fileExists(atPath: $0.path) }
         }
         var renames: [(source: URL, destination: URL)] = []
         for (file, stem) in wanted {
@@ -526,7 +531,7 @@ public enum FolderOperations {
             let folder = file.deletingLastPathComponent()
             var destination = folder.appendingPathComponent(stem + ext)
             var counter = 2
-            let suffixes = units.suffixes(of: file).filter { !$0.lowercased().hasSuffix(".json") }
+            let suffixes = units.suffixes(of: file)
             // Only a file that keeps its name is let through at it; any other file's own name is vacated, and `free` takes
             // it unless another file or shot of this rename took it meanwhile (audit 2026-12-16-14, F14-1; -15, F15-1).
             let keeps = keeping.contains(OrganisePlan.key(file))
@@ -674,6 +679,15 @@ public enum SortRules {
         let parts = calendar.dateComponents([.year, .month], from: item.date)
         let year = String(format: "%04d", parts.year ?? 0)
         return [[year, year + String(format: "-%02d", parts.month ?? 0)]]
+    }
+
+    /// Sort by Date and Event file a file not analysed yet, with no metadata file's date, by its file date: the plan says
+    /// how many (audit 2026-12-15-11, E11-3).
+    public static func fileDateNote(_ items: [MediaEntry]) -> String? {
+        let count = items.count { $0.record == nil && $0.source?.date == nil }
+        guard count > 0 else { return nil }
+        return count == 1 ? "1 file has no capture date yet and was sorted by file date."
+            : "\(count) files have no capture date yet and were sorted by file date."
     }
 
     public static func bySource(_ item: MediaEntry) -> [[String]] {
