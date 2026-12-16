@@ -394,4 +394,23 @@ final class FilesFixesTests: XCTestCase {
         XCTAssertFalse(names.contains { $0.hasPrefix(".") }, "\(names) \(entry.failures)")
         XCTAssertEqual(names.count, 3, "\(names)")
     }
+
+    /// A23-1: a raced swap's free name is never one beside another file's metadata file.
+    func testASwapsFreeNameIsNeverBesideAnOrphanedMetadataFile() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("A23-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Data("x".utf8).write(to: dir.appendingPathComponent("x.mp4"))
+        try Data("c1".utf8).write(to: dir.appendingPathComponent("clip 1.mp4"))
+        try Data("{}".utf8).write(to: dir.appendingPathComponent("clip 2 2.mp4.json"))
+        let plan = FolderOperations.batchRename([dir.appendingPathComponent("x.mp4"), dir.appendingPathComponent("clip 1.mp4")],
+                                                pattern: "clip {n}")
+        try Data("saved".utf8).write(to: dir.appendingPathComponent("clip 2.mp4"))
+        let journal = OperationJournal(folder: dir.appendingPathComponent("journal", isDirectory: true))
+        let entry = await journal.run(plan)
+        let names = try FileManager.default.contentsOfDirectory(atPath: dir.path).filter { $0 != "journal" }
+        XCTAssertEqual(entry.notes?.count, 1, "\(names)")
+        XCTAssertFalse(names.contains("clip 2 2.mp4"), "\(names) \(entry.notes ?? [])")
+        XCTAssertFalse(names.contains { $0.hasPrefix(".") }, "\(names)")
+    }
 }

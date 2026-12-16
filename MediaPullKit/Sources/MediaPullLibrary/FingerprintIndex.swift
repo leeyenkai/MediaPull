@@ -119,10 +119,9 @@ public actor FingerprintIndex {
             found = (try? manager.contentsOfDirectory(at: base, includingPropertiesForKeys: Self.listingKeys,
                                                       options: [.skipsHiddenFiles])) ?? []
         }
-        for url in found {
-            guard let values = try? url.resourceValues(forKeys: Set(Self.listingKeys)) else { continue }
-            if values.isDirectory == true { continue }
-            guard Self.mediaExtensions.contains(url.pathExtension.lowercased()), values.isRegularFile == true,
+        // Media names first, as 1.9.2 did: folders and metadata files are never asked for their details (A23-2).
+        for url in found where Self.mediaExtensions.contains(url.pathExtension.lowercased()) {
+            guard let values = try? url.resourceValues(forKeys: Set(Self.listingKeys)), values.isRegularFile == true,
                   let size = values.fileSize
             else { continue }
             listing.bySize[Int64(size), default: []].append(url.path)

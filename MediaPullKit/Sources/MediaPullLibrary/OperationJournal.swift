@@ -298,8 +298,11 @@ public actor OperationJournal {
                         let free = PlannedMove(source: move.source, destination: wanted.deletingLastPathComponent()
                             .appendingPathComponent(name), kind: move.kind)
                         let freeCompanions = units.companionMoves(of: free.source, to: free.destination)
+                        // Never beside another file's metadata file either, as `freeDestination` keeps (A23-1).
+                        let sidecar = Sidecar.sidecarURL(for: free.destination)
                         if !fm.fileExists(atPath: free.destination.path),
                            !freeCompanions.contains(where: { fm.fileExists(atPath: $0.to.path) }),
+                           !fm.fileExists(atPath: sidecar.path) || freeCompanions.contains(where: { $0.to == sidecar }),
                            (try? names.refuseTaken(free, companions: freeCompanions)) != nil
                         {
                             (move, companions) = (free, freeCompanions)
