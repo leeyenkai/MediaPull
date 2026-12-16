@@ -107,11 +107,13 @@ private struct TimelineView: View {
     var body: some View {
         let dated = entries.map { (id: $0.path, date: $0.date) }
         let first = dated.map(\.date).min() ?? Date(), last = dated.map(\.date).max() ?? Date()
-        let chosenScale = scale ?? Timeline.scale(from: first, to: last)
-        let buckets = Timeline.buckets(dated, scale: chosenScale)
+        // A scale that needs too many bars falls back to a coarser one, and the picker shows the one drawn (E19-1).
+        let wanted = scale ?? Timeline.scale(from: first, to: last)
+        let drawn = Timeline.strip(dated, wanted: wanted)
+        let shownScale = drawn.scale, buckets = drawn.buckets
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Picker("Show", selection: Binding(get: { chosenScale }, set: { scale = $0 })) {
+                Picker("Show", selection: Binding(get: { shownScale }, set: { scale = $0 })) {
                     ForEach(Timeline.Scale.allCases, id: \.self) { Text($0.label).tag($0) }
                 }
                 .pickerStyle(.segmented)
@@ -122,7 +124,10 @@ private struct TimelineView: View {
             }
             strip(buckets)
                 .frame(height: 90)
-            Text("Drag across the bars to choose a range.").font(.caption).foregroundStyle(.secondary)
+            Text(shownScale == wanted ? "Drag across the bars to choose a range."
+                : "Too many \(wanted.label.lowercased()) to show, so \(shownScale.label.lowercased()) are shown. "
+                + "Drag across the bars to choose a range.")
+                .font(.caption).foregroundStyle(.secondary)
             Divider()
             events
         }

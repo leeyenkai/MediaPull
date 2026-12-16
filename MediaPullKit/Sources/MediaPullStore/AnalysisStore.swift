@@ -192,12 +192,44 @@ public actor AnalysisStore {
 
     // MARK: Files
 
+    /// A path as the store keeps it: in one Unicode form (NFC), so a file renamed only from one form to the other keeps
+    /// one row, as Swift's own string comparison already takes the two spellings for one (audit 2026-12-16-16, E16-1).
+    /// Case is kept: where a volume tells case apart, `a.jpg` and `A.jpg` are two files.
+    static func key(_ path: String) -> String {
+        path.precomposedStringWithCanonicalMapping
+    }
+
+    private var pathsInOneForm = false
+
+    /// Rows written before paths were kept in NFC are rewritten once, before the first use of a path; of two rows for one
+    /// file, the one in NFC stays.
+    private func keepPathsInOneForm() {
+        guard !pathsInOneForm else { return }
+        pathsInOneForm = true
+        let rows = (try? modelContext.fetch(FetchDescriptor<FilePathModel>())) ?? []
+        // Compared by their bytes: Swift's `==` takes two forms of one name as equal.
+        let isKey = { (path: String) in path.utf8.elementsEqual(Self.key(path).utf8) }
+        var taken = Set(rows.lazy.map(\.path).filter(isKey))
+        var changed = false
+        for row in rows where !isKey(row.path) {
+            let key = Self.key(row.path)
+            if taken.insert(key).inserted {
+                row.path = key
+            } else {
+                modelContext.delete(row)
+            }
+            changed = true
+        }
+        if changed { try? modelContext.save() }
+    }
+
     /// What is known about these paths: their checksum, size and date when analysed, and the record version.
     /// The stored rows for these paths, fetched by path in batches rather than reading the whole table: panes reload
     /// often (every folder change) and a library can hold many thousands of paths.
     private func pathRows(_ paths: [String]) -> [FilePathModel] {
+        keepPathsInOneForm()
         var rows: [FilePathModel] = []
-        let unique = Array(Set(paths))
+        let unique = Array(Set(paths.map(Self.key)))
         for start in stride(from: 0, to: unique.count, by: 500) {
             let batch = Array(unique[start ..< min(start + 500, unique.count)])
             let predicate = #Predicate<FilePathModel> { batch.contains($0.path) }
@@ -273,11 +305,14 @@ public actor AnalysisStore {
 
     /// All paths for each checksum, for search over everything analysed.
     public func allPaths() -> [String: String] {
-        Dictionary(((try? modelContext.fetch(FetchDescriptor<FilePathModel>())) ?? []).map { ($0.path, $0.sha256) },
+        keepPathsInOneForm()
+        return Dictionary(((try? modelContext.fetch(FetchDescriptor<FilePathModel>())) ?? []).map { ($0.path, $0.sha256) },
                    uniquingKeysWith: { a, _ in a })
     }
 
     public func setPath(_ path: String, sha256: String, size: Int64, modified: Date) {
+        keepPathsInOneForm()
+        let path = Self.key(path)
         let predicate = #Predicate<FilePathModel> { $0.path == path }
         if let row = try? modelContext.fetch(FetchDescriptor(predicate: predicate)).first {
             row.sha256 = sha256
@@ -305,7 +340,8 @@ public actor AnalysisStore {
     /// Keeps records pointing at files that Organise or the Library moved (R-3804).
     public func movePaths(_ moves: [(from: String, to: String)]) {
         guard !moves.isEmpty else { return }
-        let remap = PathMoves(moves)
+        keepPathsInOneForm()
+        let remap = PathMoves(moves.map { (Self.key($0.from), Self.key($0.to)) })
         let rows = (try? modelContext.fetch(FetchDescriptor<FilePathModel>())) ?? []
         let moved = rows.compactMap { row in remap.destination(of: row.path).map { (row: row, to: $0) } }
         guard !moved.isEmpty else { return }
@@ -328,7 +364,8 @@ public actor AnalysisStore {
 
     /// Forgets paths that no longer exist. Results stay with their checksum in case the file comes back.
     public func forget(paths: [String]) {
-        let gone = Set(paths)
+        keepPathsInOneForm()
+        let gone = Set(paths.map(Self.key))
         let predicate = #Predicate<FilePathModel> { gone.contains($0.path) }
         for row in (try? modelContext.fetch(FetchDescriptor(predicate: predicate))) ?? [] {
             modelContext.delete(row)

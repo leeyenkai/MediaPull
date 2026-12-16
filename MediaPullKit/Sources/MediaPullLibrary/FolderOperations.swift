@@ -676,6 +676,15 @@ public enum SortRules {
         return [[year, year + String(format: "-%02d", parts.month ?? 0)]]
     }
 
+    /// Sort by Date and Event file a file not analysed yet, with no metadata file's date, by its file date: the plan says
+    /// how many (audit 2026-12-15-11, E11-3).
+    public static func fileDateNote(_ items: [MediaEntry]) -> String? {
+        let count = items.count { $0.record == nil && $0.source?.date == nil }
+        guard count > 0 else { return nil }
+        return count == 1 ? "1 file has no capture date yet and was sorted by file date."
+            : "\(count) files have no capture date yet and were sorted by file date."
+    }
+
     public static func bySource(_ item: MediaEntry) -> [[String]] {
         guard let name = item.source?.sourceName else { return [] }
         return [[name]]
