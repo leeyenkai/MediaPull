@@ -356,4 +356,22 @@ final class FilesFixesTests: XCTestCase {
         let values = OperationJournal.currentValues(of: tif, place: OperationJournal.place(of: tif, names: names))
         XCTAssertNotEqual(values.rating, 5)
     }
+
+    /// F21-2: a swap rename whose name was taken between its plan and its run never leaves a file under its hidden name.
+    func testASwapRenameRacedByANewShotLeavesNothingHidden() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("F21-\(UUID().uuidString)", isDirectory: true)
+        let s = dir.appendingPathComponent("S", isDirectory: true)
+        try FileManager.default.createDirectory(at: s, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        MetadataEditTests.photo(s.appendingPathComponent("1.HEIC"), type: .heic)
+        try Data("clip".utf8).write(to: s.appendingPathComponent("1.MOV"))
+        MetadataEditTests.photo(s.appendingPathComponent("2.HEIC"), type: .heic)
+        let plan = FolderOperations.batchRename([s.appendingPathComponent("2.HEIC"), s.appendingPathComponent("1.HEIC")], pattern: "{n}")
+        MetadataEditTests.photo(s.appendingPathComponent("2.png"), type: .png)
+        let journal = OperationJournal(folder: dir.appendingPathComponent("journal", isDirectory: true))
+        let entry = await journal.run(plan)
+        let names = try FileManager.default.contentsOfDirectory(atPath: s.path)
+        XCTAssertFalse(names.contains { $0.hasPrefix(".") }, "\(names) \(entry.failures)")
+        XCTAssertEqual(Set(names), ["1.HEIC", "2.png", "2 2.HEIC", "2 2.MOV"], "\(entry.failures)")
+    }
 }

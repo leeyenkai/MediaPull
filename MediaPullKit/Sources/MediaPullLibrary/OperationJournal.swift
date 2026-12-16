@@ -260,7 +260,8 @@ public actor OperationJournal {
         var carried = Set<String>()
         shotsByStem = [:]
         var names = PlacedNames()
-        for move in plan.moves {
+        for planned in plan.moves {
+            var move = planned
             if Task.isCancelled {
                 break
             }
@@ -270,9 +271,32 @@ public actor OperationJournal {
             }
             do {
                 try makeMissingFolders(move.destination.deletingLastPathComponent(), allowed: allowed, entry: &entry)
-                let companions = units.companionMoves(of: move.source, to: move.destination)
+                var companions = units.companionMoves(of: move.source, to: move.destination)
                 try Self.refuseLockedUnit(move.source, companions.map(\.from))
-                try names.refuseTaken(move, companions: companions)
+                do {
+                    try names.refuseTaken(move, companions: companions)
+                } catch where Self.isTemporary(move.source.path) {
+                    // A swap's second step is never left under its hidden name: it takes a free name, as Redo does (F21-2).
+                    let wanted = move.destination
+                    let stem = wanted.deletingPathExtension().lastPathComponent, ext = wanted.pathExtension
+                    var number = 2
+                    while true {
+                        let name = "\(stem) \(number)" + (ext.isEmpty ? "" : ".\(ext)")
+                        let free = PlannedMove(source: move.source, destination: wanted.deletingLastPathComponent()
+                            .appendingPathComponent(name), kind: move.kind)
+                        let freeCompanions = units.companionMoves(of: free.source, to: free.destination)
+                        if !fm.fileExists(atPath: free.destination.path),
+                           (try? names.refuseTaken(free, companions: freeCompanions)) != nil
+                        {
+                            (move, companions) = (free, freeCompanions)
+                            break
+                        }
+                        number += 1
+                        if number > 999 { throw error }
+                    }
+                    entry.failures.append("\(wanted.lastPathComponent) was taken since, so it was given the name "
+                        + "\(move.destination.lastPathComponent).")
+                }
                 switch move.kind {
                 case .move:
                     for file in [move.source] + companions.map(\.from) {
