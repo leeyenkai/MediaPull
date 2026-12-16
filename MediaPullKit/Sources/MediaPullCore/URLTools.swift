@@ -95,6 +95,21 @@ public enum URLNormalizer {
     }
 }
 
+/// Whose sign-in cookies a download takes (I20-3): the site's, as the engine names it (a gallery-dl site's cookie domain
+/// or home, the page yt-dlp reports for a video), so a twitter.com or youtu.be link uses an x.com or youtube.com sign-in;
+/// then the typed address's, as before. Registrable domains, each once, the site's first.
+public enum CookieDomains {
+    public static func domains(address: URL, site hosts: [String?]) -> [String] {
+        var out: [String] = []
+        for host in hosts + [address.host] {
+            guard let host = host?.trimmingCharacters(in: CharacterSet(charactersIn: ". ")), !host.isEmpty else { continue }
+            let domain = PublicSuffix.shared.registrableDomain(host)
+            if !domain.isEmpty, !out.contains(domain) { out.append(domain) }
+        }
+        return out
+    }
+}
+
 /// The Public Suffix List, for registrable domains (eTLD+1).
 public final class PublicSuffix: Sendable {
     public static let shared = PublicSuffix()

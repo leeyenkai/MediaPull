@@ -98,6 +98,19 @@ def test_profile_parts_are_read_without_network():
     assert bridge.content_choices(extractor.find("https://www.flickr.com/photos/someone/")) == ([], [])
 
 
+def test_a_site_says_where_its_sign_in_lives():
+    """I20-3: a link on another of a site's domains names the site's cookie domain and root, read without network."""
+    capture = Capture()
+    bridge.EMITTER = capture
+    bridge.op_supports({"url": "https://twitter.com/someone/status/1"})
+    found = [fields for kind, fields in capture.events if kind == "supports"][0]
+    assert found["supported"] and found["root"] == "https://x.com" and found["cookies_domain"] == ".x.com", found
+    capture.events.clear()
+    bridge.op_supports({"url": "https://mastodon.social/@someone"})
+    found = [fields for kind, fields in capture.events if kind == "supports"][0]
+    assert found["cookies_domain"] is None and found["root"] == "https://mastodon.social", found
+
+
 def test_site_choices_reach_gallery_dl_and_unknown_switches_do_not():
     from gallery_dl import config
 

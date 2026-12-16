@@ -1,6 +1,7 @@
 import Foundation
 import MediaPullCore
 import MediaPullEngines
+import MediaPullMedia
 
 /// Folders that hold an Instagram account (D-78): recognised from their own metadata files, so a folder that was renamed,
 /// moved in the Finder or made before MediaPull kept records is still an account folder.
@@ -184,8 +185,22 @@ public enum AccountFolders {
     public struct Index: Sendable {
         public var identities: Set<String> = []
         public var files = 0
+        /// Files known only by their place in a post (`igp:<post>:<num>`, no media id in their metadata), by post id.
+        public var placeFiles: [String: [URL]] = [:]
 
         public init() {}
+    }
+
+    /// The file of `post` known only by its place that holds the same picture as `staged` (R-4502: the same pixels), so
+    /// a download of it is that file, whatever was written into the file since (a rating, a date). Find Missing and Save
+    /// As into a folder MediaPull does not remember send no places (D-149 (5)), and a checksum no longer finds such a
+    /// file once it was edited in place (A14-3, I14-2). A place alone never decides: another item now at that place is
+    /// another picture and is saved.
+    public static func heldByPlace(post: String, staged: URL, in index: Index) -> URL? {
+        guard let files = index.placeFiles[post], MediaFormat.fromExtension(staged.pathExtension)?.kind == .image else { return nil }
+        return files.prefix(40).first {
+            MediaFormat.fromExtension($0.pathExtension)?.kind == .image && MetadataWriter.samePicture($0, staged)
+        }
     }
 
     /// Reads every file's metadata file when it has one (names alone are trusted only without one: a custom naming template
@@ -206,7 +221,12 @@ public enum AccountFolders {
                 : (try? Data(contentsOf: sidecar)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
             // The metadata says which item a file is; the name is read only when the metadata does not name the media
             // itself (files saved before 1.8, or no metadata at all).
-            index.identities.formUnion(InstagramIdentity.fileIdentities(fileName: name, metadata: metadata))
+            let identities = InstagramIdentity.fileIdentities(fileName: name, metadata: metadata)
+            index.identities.formUnion(identities)
+            for place in identities where place.hasPrefix("igp:") {
+                let parts = place.split(separator: ":")
+                if parts.count == 3 { index.placeFiles[String(parts[1]), default: []].append(url) }
+            }
         }
         return index
     }
@@ -388,6 +408,15 @@ public struct AccountFolderRecord: Codable, Sendable, Identifiable {
         number.split(separator: ":").first ?? ""
     }
 
+    /// Whether this is `account`'s folder: remembered under that name, or under an earlier name of the account whose id
+    /// `userID` is, so an account that renamed itself keeps its folder and that folder's memory (I19-1). The id is the
+    /// one the name has now; a pull still checks it against the folder's before saving anything (C4-M4).
+    public func belongs(to account: String, userID: String?) -> Bool {
+        if self.account == account.lowercased() { return true }
+        guard let userID, !userID.isEmpty else { return false }
+        return self.userID == userID
+    }
+
     /// Whether the folder now at `url` is another folder than this record's (one made where this one was trashed). A
     /// folder copied or restored onto another volume is the same folder. Numbers written by an earlier build used the
     /// device number, which changes on reconnecting a disk: for them only the file number counts (audit 8, C8-m3).
@@ -561,8 +590,27 @@ public actor AccountFolderStore {
         return FileManager.default.fileExists(atPath: "/Volumes/" + parts[2])
     }
 
-    /// The record of an account's folder, made when there is none yet.
-    public func record(account: String, folder url: URL) -> AccountFolderRecord {
+    /// The remembered folder of `account` that `saveFolder` is or is inside (the deepest), else the most recently updated
+    /// one inside it. Records count as well as what folders hold, since a Plain folder has no metadata files to read
+    /// (audit 4, C4-M2); a record of the account under an earlier name counts by its id (I19-1).
+    public static func remembered(of account: String, userID: String?, around saveFolder: URL,
+                                  in records: [AccountFolderRecord]) -> AccountFolderRecord?
+    {
+        let mine = records.filter { $0.belongs(to: account, userID: userID) }
+        let key = Self.key(saveFolder.path)
+        let containing = mine.filter {
+            let own = Self.key($0.path)
+            return key == own || key.hasPrefix(own + "/")
+        }.max { $0.path.count < $1.path.count }
+        let inside = mine.filter { Self.key($0.path).hasPrefix(key + "/") }
+            .max { ($0.lastUpdate ?? .distantPast, -$0.path.count) < ($1.lastUpdate ?? .distantPast, -$1.path.count) }
+        return containing ?? inside
+    }
+
+    /// The record of an account's folder, made when there is none yet. `userID`, the id the account's name has now, finds
+    /// the folder's record under an earlier name of the account (I19-1); one under this name comes first, so a folder of
+    /// someone who had the name is still found, and refused by its id.
+    public func record(account: String, folder url: URL, userID: String? = nil) -> AccountFolderRecord {
         load()
         let key = Self.key(url.path)
         followMoves()
@@ -572,12 +620,15 @@ public actor AccountFolderStore {
         // Only a different folder on the same volume is another folder: one copied to a new disk or restored from a
         // backup keeps its memory.
         let number = AccountFolderRecord.number(of: url)
-        for other in records.values where Self.key(other.path) == key && other.account == account.lowercased()
+        for other in records.values where Self.key(other.path) == key && other.belongs(to: account, userID: userID)
             && other.isAnotherFolder(at: url)
         {
             forget(other.id)
         }
-        if var existing = records.values.first(where: { Self.key($0.path) == key && $0.account == account.lowercased() }) {
+        let here = records.values.filter { Self.key($0.path) == key }
+        if var existing = here.first(where: { $0.account == account.lowercased() })
+            ?? here.first(where: { $0.belongs(to: account, userID: userID) })
+        {
             let reference = OperationJournal.reference(url.path)
             if existing.reference != reference || existing.folderNumber != number {
                 existing.reference = reference

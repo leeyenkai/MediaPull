@@ -190,3 +190,68 @@ public enum InstagramDateWindow: String, Codable, Sendable, CaseIterable, Hashab
         }
     }
 }
+
+/// Which items of a gallery or a playlist to download, as typed in an Items field (I20-2). Checked before the engine gets
+/// it: gallery-dl downloads everything for a range it cannot read and nothing for a reversed one, without a word.
+public enum ItemRange {
+    public enum Engine: Sendable { case gallery, video }
+
+    public enum Reading: Equatable, Sendable {
+        case all
+        /// As the engine is to get it: each part trimmed, joined by commas.
+        case range(String)
+        case notARange
+
+        /// What to send: nil for every item (and for text that is not a range, which never reaches the engine).
+        public var value: String? {
+            if case let .range(text) = self { return text }
+            return nil
+        }
+    }
+
+    /// Parts separated by commas, each a number ("5"), two in order joined by a hyphen ("1-50") or a number and a hyphen
+    /// ("20-", to the end); for a gallery also gallery-dl's "-10" (the first ten) and its slices ("1:24:3", the end left
+    /// out). Numbers count from 1. Nothing typed is every item. Forms an engine reads differently (yt-dlp's "-10" is the
+    /// tenth from the end) are not offered for videos.
+    public static func read(_ text: String, for engine: Engine) -> Reading {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return .all }
+        var parts: [String] = []
+        for raw in trimmed.split(separator: ",", omittingEmptySubsequences: false) {
+            guard let part = self.part(String(raw), engine: engine) else { return .notARange }
+            parts.append(part)
+        }
+        return .range(parts.joined(separator: ","))
+    }
+
+    static func part(_ raw: String, engine: Engine) -> String? {
+        let pieces = { (separator: Character) in
+            raw.split(separator: separator, omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
+        }
+        func number(_ text: String) -> Int? {
+            guard !text.isEmpty, text.allSatisfy({ $0.isASCII && $0.isNumber }), let value = Int(text), value >= 1 else { return nil }
+            return value
+        }
+        if raw.contains(":") {
+            let slice = pieces(":")
+            guard engine == .gallery, !raw.contains("-"), slice.count <= 3 else { return nil }
+            // Each number optional, at least one given; the end is left out, so it must come after the start.
+            guard slice.allSatisfy({ $0.isEmpty || number($0) != nil }), slice.contains(where: { !$0.isEmpty }) else { return nil }
+            if let start = number(slice[0]), let end = number(slice[1]), end <= start { return nil }
+            return slice.joined(separator: ":")
+        }
+        let span = pieces("-")
+        switch span.count {
+        case 1:
+            return number(span[0]).map(String.init)
+        case 2:
+            let start = number(span[0]), end = number(span[1])
+            if let start, let end { return start <= end ? "\(start)-\(end)" : nil }
+            if let start, span[1].isEmpty { return "\(start)-" }
+            if let end, span[0].isEmpty, engine == .gallery { return "-\(end)" }
+            return nil
+        default:
+            return nil
+        }
+    }
+}

@@ -51,8 +51,9 @@ struct VideoForm: View {
                 header(info)
                 Picker("Format", selection: $format) {
                     ForEach(VideoDownloadFormat.allCases, id: \.self) { choice in
+                        // Audio only needs a track of its own (I16-3).
                         Text(choice.label).tag(choice)
-                            .disabled(!choice.isAudioOnly && heights(choice, info).isEmpty)
+                            .disabled(!choice.isOffered(in: info.formats, policy: codecPolicy, av1Decodable: canDecodeAV1))
                     }
                 }
                 .help(format.detail)
@@ -71,9 +72,10 @@ struct VideoForm: View {
                     Spacer()
                     Button("Save As…") { model.chooseExactFolder { save(into: $0) } }
                         .help("Choose the folder the videos go into, exactly, with no site or channel folders")
+                        .disabled(!rangeReads)
                     Button(extras.playlist ? "Download All" : "Download") { save() }
                         .buttonStyle(.borderedProminent)
-                        .disabled(root == nil)
+                        .disabled(root == nil || !rangeReads)
                 }
             } else if let failure {
                 Label(failure, systemImage: "film.stack").foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -109,6 +111,9 @@ struct VideoForm: View {
                                                                                 set: { extras.playlistItems = $0.nonEmpty }))
                     TextField("At most", value: $extras.maxDownloads, format: .number).frame(width: 70)
                 }
+                if !rangeReads {
+                    Text("Not a range").font(.caption).foregroundStyle(.red)
+                }
                 Toggle("Only videos uploaded between", isOn: $useDates)
                 if useDates {
                     HStack {
@@ -136,6 +141,10 @@ struct VideoForm: View {
     }
 
     private var root: SaveDestination? { model.saveFolder.map(app.destination(for:)) }
+
+    /// The playlist's Items, checked before the engine gets them (I20-2).
+    private var itemRange: ItemRange.Reading { ItemRange.read(extras.playlistItems ?? "", for: .video) }
+    private var rangeReads: Bool { !extras.playlist || itemRange != .notARange }
 
     private func lookUp() async {
         info = nil
@@ -224,19 +233,20 @@ struct VideoForm: View {
 
     /// `exactFolder`: Save As (D-108), exactly into that folder.
     private func save(into exactFolder: URL? = nil) {
-        guard let info, var root = exactFolder.map(app.destination(for:)) ?? root else { return }
+        guard rangeReads, let info, var root = exactFolder.map(app.destination(for:)) ?? root else { return }
         root.exact = exactFolder != nil
         var chosen = extras
         if subtitleChoice != .none {
             chosen.subtitles = subtitleLanguages.split(whereSeparator: { $0 == "," || $0 == " " }).map(String.init).filter { !$0.isEmpty }
             chosen.autoSubtitles = subtitleChoice == .automatic
         }
+        // Items apply to a playlist only, as they read (I20-2).
+        chosen.playlistItems = chosen.playlist ? itemRange.value : nil
         if chosen.playlist, useDates {
-            let formatter = DateFormatter()
-            formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.dateFormat = "yyyyMMdd"
-            chosen.dateAfter = formatter.string(from: after)
-            chosen.dateBefore = formatter.string(from: before)
+            // From after To is the same window, not an engine error (I20-4).
+            let window = VideoDates.window(after, before)
+            chosen.dateAfter = window.after
+            chosen.dateBefore = window.before
         }
         chosen.rateLimit = speed > 0 ? speed * 1_000_000 : nil
         app.engines.saveVideo(info, pageURL: url, format: format, height: format.isAudioOnly ? nil : height,
