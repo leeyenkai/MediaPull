@@ -297,7 +297,7 @@ final class SavingFixesTests: XCTestCase {
         await index.record(placed, sha256: try sha(placedData))
         let foundPlaced = await index.duplicate(sha256: try sha(placedData), size: 5000, in: root, recursive: false)
         XCTAssertEqual(foundPlaced?.lastPathComponent, "placed.jpg")
-        // Added outside MediaPull: the folder's date changed, so it is listed again and the file found.
+        // Added outside MediaPull: found, the folder being listed afresh.
         let outsideData = Data(repeating: 201, count: 6000)
         try outsideData.write(to: root.appendingPathComponent("outside.jpg"))
         let foundOutside = await index.duplicate(sha256: try sha(outsideData), size: 6000, in: root, recursive: false)

@@ -87,7 +87,7 @@ D-158 row; none contradicts an earlier decision. App-target changes were type-ch
   change lists the scope again. A change missed (a file rewritten in place, a FAT disk's two-second dates) can only save
   a second copy, never lose a file. At most eight scopes are kept.
 - **Files:** `MediaPullLibrary/FingerprintIndex.swift`.
-- **Test:** `testAFolderIsListedOnceForARunOfSaves` (listed once for a run, a placed file found without listing, files
+- **Test:** `testEverySaveFindsWhatTheFolderHoldsNow` (as restated by D-160) (listed once for a run, a placed file found without listing, files
   added outside MediaPull found, in a subfolder too, a deleted file not reported).
 
 ## S20-3: Text search over inline pictures
@@ -132,7 +132,7 @@ D-158 row; none contradicts an earlier decision. App-target changes were type-ch
   is saved; only a version still busy at its download (or busy and never downloadable) holds the item.
 - **Files:** `MediaPullLibrary/SavePipeline.swift` (`saveOne`: busy versions joined to the attempts; the file in hand held
   rather than failed while one is untried).
-- **Test:** `testAVersionBusyAtItsCheckIsStillTried` (table: busy at the check then downloads, busy throughout, smaller,
+- **Test:** `testAVersionBusyAtItsCheckHoldsItsItemForARetry` (as restated by D-159 (1)) (table: busy at the check then downloads, busy throughout, smaller,
   gone at the download).
 - **Amends:** D-148 (2) wording ("a version whose check or download fails for a while": a check only until its download
   is tried).

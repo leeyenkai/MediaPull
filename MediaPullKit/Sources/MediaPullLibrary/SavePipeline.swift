@@ -408,7 +408,7 @@ public final class SavePipeline: Sendable {
         guard let sha = try? FileHasher.sha256(of: file) else { return (nil, nil) }
         // Only a video or sound: a picture's conversion gives the same bytes again and is found by them, so a changed
         // conversion setting (keep WebP) is followed for pictures (S21-7).
-        guard item.kind == .video || item.kind == .audio else { return (sha, nil) }
+        guard [.video, .stream, .audio].contains(item.kind) else { return (sha, nil) }
         let (scope, recursive) = Self.duplicateScope(of: ArchivePlanner.folder(for: item, target: target, settings: settings),
                                                      target: target, item: item)
         return (sha, await index.convertedCopy(of: sha, in: scope, recursive: recursive))

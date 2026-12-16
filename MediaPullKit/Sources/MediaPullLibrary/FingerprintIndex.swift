@@ -17,18 +17,12 @@ public actor FingerprintIndex {
     /// A scope's media files by size, listed afresh for every look-up, as 1.9.2 did: the cache D-158 kept between saves
     /// (S19-3) missed changes in three ways in two rounds, and was taken back (D-160).
     struct Listing {
-        var folder: String
-        var recursive: Bool
         var bySize: [Int64: [String]]
-        var folders: [String: Double]
-        var made: Date
     }
 
     private var entries: [String: Entry] = [:]
     /// Paths by the checksum of the download they were converted from.
     private var converted: [String: Set<String>] = [:]
-    /// How many times a scope was listed, for tests.
-    private(set) var listed = 0
     private let storeURL: URL?
     private var dirty = false
     private var saveScheduled = false
@@ -109,9 +103,8 @@ public actor FingerprintIndex {
 
     private func listing(of folder: URL, recursive: Bool) -> Listing {
         let top = folder.standardizedFileURL.path
-        listed += 1
         let manager = FileManager.default
-        var listing = Listing(folder: top, recursive: recursive, bySize: [:], folders: [top: Self.modified(top) ?? 0], made: Date())
+        var listing = Listing(bySize: [:])
         let base = URL(fileURLWithPath: top, isDirectory: true)
         var found: [URL] = []
         if recursive {
@@ -128,21 +121,13 @@ public actor FingerprintIndex {
         }
         for url in found {
             guard let values = try? url.resourceValues(forKeys: Set(Self.listingKeys)) else { continue }
-            if values.isDirectory == true {
-                if recursive { listing.folders[url.standardizedFileURL.path] = values.contentModificationDate?.timeIntervalSince1970 ?? 0 }
-                continue
-            }
+            if values.isDirectory == true { continue }
             guard Self.mediaExtensions.contains(url.pathExtension.lowercased()), values.isRegularFile == true,
                   let size = values.fileSize
             else { continue }
             listing.bySize[Int64(size), default: []].append(url.path)
         }
         return listing
-    }
-
-    private static func modified(_ path: String) -> Double? {
-        (try? URL(fileURLWithPath: path, isDirectory: true).resourceValues(forKeys: [.contentModificationDateKey]))?
-            .contentModificationDate?.timeIntervalSince1970
     }
 
     private var reserved = Set<String>()
