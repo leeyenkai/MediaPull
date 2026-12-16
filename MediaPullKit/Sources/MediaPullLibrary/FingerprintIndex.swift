@@ -89,6 +89,24 @@ public actor FingerprintIndex {
             else { continue }
             return url
         }
+        // Moved or renamed since inside the scope (Organise keeps a file's content and modification date): found among the
+        // files of its size and date, by its own checksum (A21-2).
+        let recorded = (converted[original] ?? []).compactMap { entries[$0] }.filter { $0.original == original }
+        guard !recorded.isEmpty else { return nil }
+        let listed = listing(of: folder, recursive: recursive)
+        for entry in recorded {
+            for path in listed.bySize[entry.size] ?? [] where entries[path]?.sha256 != entry.sha256 || entries[path]?.original == nil {
+                let url = URL(fileURLWithPath: path)
+                guard (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate?
+                    .timeIntervalSince1970 == entry.modified, !FileFlags.isDataless(url),
+                    let hash = try? FileHasher.sha256(of: url), hash == entry.sha256 else { continue }
+                entries[path] = Entry(size: entry.size, modified: entry.modified, sha256: hash, original: original)
+                converted[original, default: []].insert(path)
+                dirty = true
+                scheduleSave()
+                return url
+            }
+        }
         return nil
     }
 

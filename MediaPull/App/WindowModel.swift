@@ -97,7 +97,7 @@ final class WindowModel: Identifiable, MediaGridOwner {
     /// while that file is still the one saved (D-138 (1)).
     @ObservationIgnored var savedStamps: [String: FileStamp] = [:]
     /// The version each of those was saved from: a later save skips the item only while that is still its best (D-139).
-    @ObservationIgnored var savedVersions: [String: String] = [:]
+    @ObservationIgnored var savedVersions: [String: Set<String>] = [:]
     var gridRevision = 0
     /// Thumbnail size in the Extracted grid, set by the zoom slider, pinch, ⌘+ and ⌘- (SPEC R-1001a).
     var cellSize: CGFloat = AppModel.shared.preferences.thumbnailSize {
@@ -187,6 +187,8 @@ final class WindowModel: Identifiable, MediaGridOwner {
     /// The image or video editor open in the Preview pane, so selecting another item does not discard its changes.
     @ObservationIgnored weak var activeEditor: (any UnsavedEditing)?
     @ObservationIgnored private var probing = Set<String>()
+    /// Grid checks still running or waiting to try again: cancelled when the page's items go (B21-4).
+    @ObservationIgnored private var probeTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var listenTask: Task<Void, Never>?
     @ObservationIgnored private var supportTask: Task<Void, Never>?
     @ObservationIgnored private var scrollTask: Task<Void, Never>?
@@ -223,6 +225,7 @@ final class WindowModel: Identifiable, MediaGridOwner {
     }
 
     deinit {
+        probeTasks.values.forEach { $0.cancel() }
         listenTask?.cancel()
         supportTask?.cancel()
         scrollTask?.cancel()
@@ -499,6 +502,8 @@ final class WindowModel: Identifiable, MediaGridOwner {
         libraryChecked.removeAll()
         selection.removeAll()
         probing.removeAll()
+        probeTasks.values.forEach { $0.cancel() }
+        probeTasks.removeAll()
     }
 
     func remove(_ ids: Set<String>) {
@@ -560,16 +565,23 @@ final class WindowModel: Identifiable, MediaGridOwner {
         // came after still takes the answer (S16-4).
         for variant in targets where !probing.contains(item.id + "\u{0}" + variant.id) {
             guard let scheme = variant.url.scheme, ["http", "https", "data"].contains(scheme) else { continue }
-            probing.insert(item.id + "\u{0}" + variant.id)
+            let key = item.id + "\u{0}" + variant.id
+            probing.insert(key)
             let context = requestContext(for: variant.url, item: item)
             let prober = app.prober
             let ingestor = ingestor
             let itemID = item.id
             let retries = Self.probeRetries
-            // A check answered for a while only is tried again later, a few times at most (B14-1).
-            Task.detached(priority: .utility) {
+            // A check answered for a while only is tried again later, a few times at most (B14-1); still unanswered after
+            // the last, the version is checked again the next time the item is looked at (B21-4).
+            probeTasks[key] = Task.detached(priority: .utility) { [weak self] in
                 let result = await prober.probe(variant, context: context, retryingAfter: retries)
+                guard !Task.isCancelled else { return }
                 await ingestor.apply(probe: result, itemID: itemID, variantID: variant.id)
+                await MainActor.run {
+                    self?.probeTasks[key] = nil
+                    if result.temporary { self?.probing.remove(key) }
+                }
             }
         }
     }
@@ -628,8 +640,9 @@ final class WindowModel: Identifiable, MediaGridOwner {
         case let .started(id): states[id] = .saving(nil)
         case let .progress(id, fraction): states[id] = .saving(fraction)
         case let .finished(id, outcome, _, variantID):
-            // The version the save measured and saved, not the one this window thought best when it asked (A17-4, B20-1).
-            if outcome.isSuccess { savedVersions[id] = variantID }
+            // The version the save measured and saved, and the one this window thinks best: both stand for that file, since
+            // what the save measured does not reach the window (A17-4, B20-1, B21-2).
+            if outcome.isSuccess { savedVersions[id] = Set([variantID, itemsByID[id]?.bestID].compactMap(\.self)) }
             switch outcome {
             case let .saved(url): states[id] = .saved(url)
             case let .duplicate(url): states[id] = .duplicate(url)
@@ -1342,7 +1355,7 @@ final class WindowModel: Identifiable, MediaGridOwner {
         // library by its key is not: an address, a highlight's cover or a profile picture keeps its key when its picture
         // changes (I18-1, I20-1; D-157 (2) replaces D-156 (2)).
         let pulled = item.source.engine != nil && { if case .saved = states[item.id] { true } else { false } }()
-        if let saved = states[item.id]?.savedURL, savedVersions[item.id] == item.bestID || pulled,
+        if let saved = states[item.id]?.savedURL, item.bestID.map { savedVersions[item.id]?.contains($0) == true } == true || pulled,
            FileManager.default.fileExists(atPath: saved.path)
         {
             return saved

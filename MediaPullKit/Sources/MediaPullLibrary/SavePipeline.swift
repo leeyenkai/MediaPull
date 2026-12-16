@@ -237,10 +237,14 @@ public final class SavePipeline: Sendable {
                     }
                 }
                 var saving = variant
-                var size = analysis.map { PixelSize(width: $0.width, height: $0.height) } ?? variant.pixelSize
+                // A video's own file says its size too, so a held smaller source never wins over it unmeasured (B21-1).
+                var fileSize = analysis.map { PixelSize(width: $0.width, height: $0.height) }
+                let isVideo = VariantRanker.isVideoSource(variant) || item.kind == .video
+                if fileSize == nil, isVideo { fileSize = await LocalVideoInfo.load(file).size }
+                var size = fileSize ?? variant.pixelSize
                 if !guessed || analysis == nil, let guess = held {
                     held = nil
-                    if (analysis.map { $0.width * $0.height } ?? 0) <= guess.pixels {
+                    if (fileSize?.pixels ?? (isVideo ? .max : 0)) <= guess.pixels {
                         (file, source, modified) = (guess.file, guess.source, guess.modified)
                         saving = guess.variant
                         size = PixelSize(width: guess.width, height: guess.pixels / max(guess.width, 1))

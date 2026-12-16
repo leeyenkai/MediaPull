@@ -56,6 +56,11 @@ final class Audit2026Dec16DownloadFixesTests: XCTestCase {
         XCTAssertNil(AccountFolderStore.remembered(of: "alice2", userID: nil, around: library, in: records))
         XCTAssertNil(AccountFolderStore.remembered(of: "alice2", userID: "99", around: library, in: records))
         XCTAssertEqual(AccountFolderStore.remembered(of: "alice", userID: nil, around: library, in: records)?.id, record.id)
+        // I21-3: the account's own folder, known by its id, comes before an earlier holder's of the name updated later.
+        var earlier = AccountFolderRecord(account: "alice2", folder: library.appendingPathComponent("alice2"))
+        earlier.userID = "70"
+        earlier.lastUpdate = Date()
+        XCTAssertEqual(AccountFolderStore.remembered(of: "alice2", userID: "50", around: library, in: [earlier, record])?.id, record.id)
     }
 
     /// The store gives the folder's own record to the new name, never a second, empty one; under the folder's own name its
@@ -92,6 +97,8 @@ final class Audit2026Dec16DownloadFixesTests: XCTestCase {
             ("https://www.pixiv.net/en/users/1", [nil, "www.pixiv.net"], ["pixiv.net"]),
             ("https://mastodon.social/@a", ["", "mastodon.social"], ["mastodon.social"]),
             ("https://example.com/page", [], ["example.com"]),
+            // B21-3: a page handed to Instagram never takes the browser's Instagram sign-in.
+            ("https://blog.example.com/post", ["www.instagram.com"], ["example.com"]),
         ]
         for (address, site, domains) in cases {
             XCTAssertEqual(CookieDomains.domains(address: try XCTUnwrap(URL(string: address)), site: site), domains, address)

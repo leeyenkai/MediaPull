@@ -602,8 +602,10 @@ public actor AccountFolderStore {
             let own = Self.key($0.path)
             return key == own || key.hasPrefix(own + "/")
         }.max { $0.path.count < $1.path.count }
+        // The account's own folder, known by its id, before one of an earlier holder of the name (I21-3).
+        func own(_ record: AccountFolderRecord) -> Int { userID != nil && record.userID == userID ? 1 : 0 }
         let inside = mine.filter { Self.key($0.path).hasPrefix(key + "/") }
-            .max { ($0.lastUpdate ?? .distantPast, -$0.path.count) < ($1.lastUpdate ?? .distantPast, -$1.path.count) }
+            .max { (own($0), $0.lastUpdate ?? .distantPast, -$0.path.count) < (own($1), $1.lastUpdate ?? .distantPast, -$1.path.count) }
         return containing ?? inside
     }
 

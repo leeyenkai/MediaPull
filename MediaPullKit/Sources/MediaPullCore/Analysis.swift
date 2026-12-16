@@ -252,7 +252,7 @@ public struct AnalysisRecord: Codable, Sendable, Hashable {
     /// Bump when a model or rule changes, so files are analysed again in the background (R-3603).
     public static let currentVersion = 1
     /// Bump when reading facts from files changes: facts are read again, no model runs again (R-4210).
-    public static let currentFactsVersion = 4
+    public static let currentFactsVersion = 5
 
     public var sha256: String
     public var version: Int

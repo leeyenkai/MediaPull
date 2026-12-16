@@ -365,7 +365,7 @@ public enum VariantRanker {
     }
 
     /// A video's source, whichever way it was found (a `<source>`, `og:video`, a fetch; S10-3).
-    static func isVideoSource(_ variant: MediaVariant) -> Bool {
+    public static func isVideoSource(_ variant: MediaVariant) -> Bool {
         variant.origin == .video || variant.format?.kind == .video && !variant.requiresEngine
     }
 

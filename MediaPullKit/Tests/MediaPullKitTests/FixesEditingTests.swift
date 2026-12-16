@@ -220,6 +220,9 @@ final class FixesEditingTests: XCTestCase {
         Big City\tNorth\tLand\t10.0000\t10.0000\t1000000
         Village\tNorth\tLand\t10.0000\t10.0900\t1200
         Town\tNorth\tLand\t10.1000\t10.0000\t20000
+        San Francisco\tCalifornia\tUnited States\t37.7749\t-122.4194\t827526
+        Chinatown\tCalifornia\tUnited States\t37.7941\t-122.4078\t100574
+        Parkside\tCalifornia\tUnited States\t37.7509\t-122.4880\t30000
         """
         let url = try folder().appendingPathComponent("places.tsv")
         try table.write(to: url, atomically: true, encoding: .utf8)
@@ -236,6 +239,9 @@ final class FixesEditingTests: XCTestCase {
             (10.0000, 10.0700, "Village"),
             (10.0800, 10.0000, "Town"),
             (10.0050, 10.0000, "Big City"),
+            // A city centre with a large listed part: the city's reach covers the photo (E21-E1).
+            (37.7880, -122.4075, "San Francisco"),
+            (37.7520, -122.4860, "Parkside"),
             (0, 0, nil),
         ]
         for (lat, lon, expected) in cases {

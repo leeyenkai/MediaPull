@@ -588,7 +588,8 @@ final class AppModel {
             job.state = .running
             let present = await Task.detached(priority: .userInitiated) {
                 alreadySaved.filter { id, url in
-                    versionsThen[id] != nil && versionsThen[id] == bestNow[id] && stampsThen[id].map { FileStamp(of: url) == $0 } ?? false
+                    bestNow[id].map { versionsThen[id]?.contains($0) == true } == true
+                        && stampsThen[id].map { FileStamp(of: url) == $0 } ?? false
                 }
             }.value
             let toSave = items

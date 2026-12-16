@@ -115,6 +115,9 @@ final class EngineService {
     var lookupErrors: [String: String] = [:]
     @ObservationIgnored private var instagramQueue: [(job: Job, run: () async -> Void)] = []
     @ObservationIgnored private var instagramBusy = false
+    /// Account look-ups waiting for the running Instagram job: they go before queued pulls, so a pull of a renamed account
+    /// knows its id when it chooses its folder (I21-2).
+    @ObservationIgnored private var lookupsWaiting = 0
 
     init(app: AppModel) {
         self.app = app
@@ -208,10 +211,15 @@ final class EngineService {
         if instagramBusy {
             // Wait for the running Instagram job, then look the account up.
             lookupErrors[username] = "Account details appear once the current Instagram job finishes."
+            lookupsWaiting += 1
             while instagramBusy, !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(2))
             }
-            guard !Task.isCancelled else { return }
+            lookupsWaiting -= 1
+            guard !Task.isCancelled else {
+                pumpInstagram()
+                return
+            }
             lookupErrors[username] = nil
         }
         // A lookup is an Instagram request too: pulls wait for it, one at a time (R-1113).
@@ -476,7 +484,7 @@ final class EngineService {
     /// Runs queued Instagram jobs one at a time. Each job's task is the running pull, so Cancel
     /// stops the engine immediately.
     private func pumpInstagram() {
-        guard !instagramBusy else { return }
+        guard !instagramBusy, lookupsWaiting == 0 else { return }
         while let next = instagramQueue.first, next.job.state.isFinished {
             instagramQueue.removeFirst()
         }

@@ -82,12 +82,16 @@ public final class OfflineGeocoder: Sendable {
         guard let nearest else { return nil }
         let first = places[nearest.index]
         var chosen = first
+        // A larger place of the nearest's region is named instead when its reach covers the photo itself (a city centre
+        // with many listed parts, E21-E1), or covers a nearest place it is ten times larger than (a part of the city).
         for index in nearby {
             let p = places[index]
-            guard p.population > chosen.population, Int64(p.population) >= 10 * Int64(max(first.population, 1)),
-                  p.region == first.region, p.country == first.country else { continue }
+            guard p.population > chosen.population, p.region == first.region, p.country == first.country else { continue }
             let reach = Double(p.population).squareRoot() / 250
-            if Self.distanceKm(Double(first.lat), Double(first.lon), Double(p.lat), Double(p.lon)) <= reach { chosen = p }
+            let coversPhoto = Self.distanceKm(latitude, longitude, Double(p.lat), Double(p.lon)) <= reach
+            let coversPart = Int64(p.population) >= 10 * Int64(max(first.population, 1))
+                && Self.distanceKm(Double(first.lat), Double(first.lon), Double(p.lat), Double(p.lon)) <= reach
+            if coversPhoto || coversPart { chosen = p }
         }
         return PlaceName(city: chosen.name, region: chosen.region.isEmpty ? nil : chosen.region, country: chosen.country)
     }

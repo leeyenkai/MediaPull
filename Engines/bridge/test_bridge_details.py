@@ -758,6 +758,17 @@ def test_two_files_of_one_name_are_staged_apart():
         config.clear()
 
 
+
+def test_an_audio_file_without_its_codec_is_listed():
+    """I21-1: an m4a listed with no codec (a page's <audio>) is offered as audio; a storyboard is not."""
+    formats = bridge.listed_formats({"formats": [
+        {"format_id": "a", "ext": "m4a", "vcodec": "none"},
+        {"format_id": "sb", "ext": "mhtml", "vcodec": "none"},
+        {"format_id": "v", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a.40.2"},
+    ]})
+    assert [f["id"] for f in formats] == ["a", "v"], formats
+    assert formats[0]["acodec"] == "unknown", formats
+
 if __name__ == "__main__":
     tests = [value for name, value in sorted(globals().items()) if name.startswith("test_")]
     for test in tests:

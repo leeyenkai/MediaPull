@@ -104,6 +104,9 @@ public enum CookieDomains {
         for host in hosts + [address.host] {
             guard let host = host?.trimmingCharacters(in: CharacterSet(charactersIn: ". ")), !host.isEmpty else { continue }
             let domain = PublicSuffix.shared.registrableDomain(host)
+            // A page the engine hands to Instagram never takes the browser's Instagram sign-in: Instagram is pulled only
+            // through its own queue, pacing and checkpoint stop (R-1113, B21-3).
+            if domain == "instagram.com", PublicSuffix.shared.registrableDomain(address.host ?? "") != domain { continue }
             if !domain.isEmpty, !out.contains(domain) { out.append(domain) }
         }
         return out

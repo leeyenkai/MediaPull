@@ -1326,9 +1326,21 @@ def op_video_info(request):
         EMITTER.emit("error", code="no_video", message="No downloadable video was found on this page.", fatal=True)
         finish("failed")
         return
+    formats = listed_formats(info)
+    meta = video_meta(info)
+    meta["thumbnail"] = info.get("thumbnail")
+    EMITTER.emit("video_info", formats=formats, **meta)
+    finish("completed")
+
+
+def listed_formats(info):
+    """The formats a page offers, as the Downloads form lists them."""
     formats = []
     for fmt in info.get("formats") or []:
         vcodec, acodec = fmt.get("vcodec") or "none", fmt.get("acodec") or "none"
+        # An audio file listed without its codec (a page's <audio>, a podcast's m4a) is audio all the same (I21-1).
+        if vcodec == "none" and not fmt.get("acodec") and fmt.get("ext") in ("m4a", "mp3", "aac", "opus", "ogg"):
+            acodec = "unknown"
         if vcodec == "none" and acodec == "none":
             continue
         if (fmt.get("protocol") or "").startswith(("m3u8", "http_dash_segments")) and fmt.get("ext") not in ("mp4", "m4a", "webm"):
@@ -1338,10 +1350,7 @@ def op_video_info(request):
             "fps": fmt.get("fps"), "vcodec": vcodec, "acodec": acodec, "abr": fmt.get("abr"), "tbr": fmt.get("tbr"),
             "size": fmt.get("filesize") or fmt.get("filesize_approx"), "drm": bool(fmt.get("has_drm")),
         })
-    meta = video_meta(info)
-    meta["thumbnail"] = info.get("thumbnail")
-    EMITTER.emit("video_info", formats=formats, **meta)
-    finish("completed")
+    return formats
 
 
 def refuse_live_streams(info, incomplete=False):

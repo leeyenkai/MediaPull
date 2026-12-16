@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 @testable import MediaPullCore
 @testable import MediaPullLibrary
@@ -223,6 +224,12 @@ final class SavingFixesTests: XCTestCase {
         await first.persist()
         let outcome = try await saveStaged(FingerprintIndex(storeURL: store))
         XCTAssertEqual(outcome, .duplicate(earlier))
+        // A21-2: renamed since (as Organise does, keeping content and date), it is still found.
+        let renamed = root.appendingPathComponent("renamed.png")
+        try FileManager.default.moveItem(at: earlier, to: renamed)
+        let afterRename = try await saveStaged(FingerprintIndex(storeURL: store))
+        XCTAssertEqual(afterRename.url?.resolvingSymlinksInPath(), renamed.resolvingSymlinksInPath(), "\(afterRename)")
+        try FileManager.default.moveItem(at: renamed, to: earlier)
         // Changed since: no longer that download's file, so the download is saved.
         try ImageWriter.write(XCTUnwrap(ConversionTests.gradient(width: 30, height: 20, alpha: false)), type: "public.png", to: earlier)
         let later = FingerprintIndex(storeURL: store)
@@ -438,6 +445,81 @@ final class RecoveringProtocol: URLProtocol, @unchecked Sendable {
             .flatMap { try? ImageWriter.write($0, type: "public.jpeg", to: file) }.flatMap { try? Data(contentsOf: file) } ?? Data()
         let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
                                        headerFields: ["Content-Type": "image/jpeg", "Content-Length": "\(data.count)"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+/// B21-1: a video's larger source that was busy at its check, then downloads, is saved over the smaller one held for it.
+final class BusyVideoSourceTests: XCTestCase {
+    static func clip(width: Int, height: Int) async throws -> Data {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("clip-\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [AVVideoCodecKey: AVVideoCodecType.h264,
+                                                                           AVVideoWidthKey: width, AVVideoHeightKey: height])
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: nil)
+        writer.add(input)
+        writer.startWriting()
+        writer.startSession(atSourceTime: .zero)
+        var buffer: CVPixelBuffer?
+        CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA, nil, &buffer)
+        for frame in 0 ..< 3 {
+            while !input.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(5)) }
+            adaptor.append(try XCTUnwrap(buffer), withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: 10))
+        }
+        input.markAsFinished()
+        await writer.finishWriting()
+        return try Data(contentsOf: url)
+    }
+
+    func testABusyLargerVideoSourceThatDownloadsIsSaved() async throws {
+        VideoProtocol.files = ["/busyv-1080.mp4": try await Self.clip(width: 1920, height: 1080),
+                               "/v-720.mp4": try await Self.clip(width: 1280, height: 720)]
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("R21-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let ingestor = ExtractionIngestor(interval: .milliseconds(1))
+        let page = URL(string: "https://example.com/post/")!
+        let items = #"{"u":"/v-720.mp4","k":"video","w":1280,"h":720,"g":1},{"u":"/busyv-1080.mp4","k":"video","g":1}"#
+        await ingestor.ingest(json: #"{"v":1,"page":"https://example.com/post/","items":["# + items + "]}",
+                              frame: FrameInfo(frameURL: page, isMainFrame: true, origin: nil, pageURL: page, pageTitle: nil))
+        let found = await ingestor.snapshot().items
+        let item = try XCTUnwrap(found.first)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [VideoProtocol.self]
+        let pipeline = SavePipeline(gate: NetworkGate(configuration: config), converter: MediaConverter(ffmpeg: nil),
+                                    index: FingerprintIndex(storeURL: nil), workDirectory: root.appendingPathComponent(".work"),
+                                    engine: nil)
+        let outcomes = await pipeline.save([item], target: SaveTarget(folder: root, layout: .plain, autoSubfolders: false),
+                                           settings: SaveSettings(), context: SaveContext()) { _ in }
+        let saved = try XCTUnwrap(outcomes[item.id]?.url, "\(String(describing: outcomes[item.id]))")
+        let size = await LocalVideoInfo.load(saved).size
+        XCTAssertEqual(size?.width, 1920)
+    }
+}
+
+/// Serves `files`; a name starting with "busyv" refuses a check (a Range request) for a while and serves the whole file.
+final class VideoProtocol: URLProtocol, @unchecked Sendable {
+    nonisolated(unsafe) static var files: [String: Data] = [:]
+    override static func canInit(with _: URLRequest) -> Bool { true }
+    override static func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let path = request.url?.path ?? ""
+        let range = request.value(forHTTPHeaderField: "Range") != nil
+        guard let data = Self.files[path], !(range && path.contains("busyv")) else {
+            let status = Self.files[path] == nil ? 404 : 429
+            client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1",
+                                                                  headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
+                                       headerFields: ["Content-Type": "video/mp4", "Content-Length": "\(data.count)"])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: data)
         client?.urlProtocolDidFinishLoading(self)

@@ -341,4 +341,19 @@ final class FilesFixesTests: XCTestCase {
         XCTAssertTrue(renamed.failures.isEmpty, "\(renamed.failures)")
         XCTAssertEqual(try names(e), ["y.HEIC", "y.MOV", "y.MOV.json"])
     }
+
+    /// A21-1: the Details inspector shows an export beside a RAW its own values, not the RAW's `.xmp`.
+    func testTheInspectorShowsAnExportItsOwnValuesBesideARAW() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("A21-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Data("raw".utf8).write(to: dir.appendingPathComponent("IMG_1.CR3"))
+        MetadataEditTests.photo(dir.appendingPathComponent("IMG_1.tif"), type: .tiff)
+        let xmp = dir.appendingPathComponent("IMG_1.xmp")
+        try MetadataWriter.xmpData(setting: MetadataValues(fields: [.rating], rating: 5), over: nil).write(to: xmp)
+        let names = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        let tif = dir.appendingPathComponent("IMG_1.tif")
+        let values = OperationJournal.currentValues(of: tif, place: OperationJournal.place(of: tif, names: names))
+        XCTAssertNotEqual(values.rating, 5)
+    }
 }

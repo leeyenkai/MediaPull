@@ -55,7 +55,11 @@ public extension OperationJournal {
     /// The values MediaPull shows for an item: its file's, with its `.xmp` over them (R-4502).
     static func currentValues(of lead: URL, place: MetadataPlace) -> MetadataValues {
         let own = MetadataWriter.values(of: lead)
-        guard let xmp = place.xmp, let over = MetadataWriter.values(ofXMPAt: xmp) else { return own }
+        guard let xmp = place.xmp else { return own }
+        // A RAW's `.xmp` is the RAW's alone: an export of its name shows its own values, as the listing does (A21-1).
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: lead.deletingLastPathComponent().path)) ?? []
+        guard MediaUnits.readsEditFiles(of: lead.lastPathComponent, in: names),
+              let over = MetadataWriter.values(ofXMPAt: xmp) else { return own }
         return own.merging(over)
     }
 
