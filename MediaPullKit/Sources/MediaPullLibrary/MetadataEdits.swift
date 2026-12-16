@@ -181,17 +181,19 @@ public extension OperationJournal {
     }
 
     /// Another shot in the folder with the item's name but not of its unit (a photo, RAW file or clip; a video or audio
-    /// file is none and reads no `.xmp`, D-151 (7)): a `<name>.xmp` would be read for both.
+    /// file is none and reads no `.xmp`, D-151 (7)): a `<name>.xmp` would be read for both. None when the item's shot owns
+    /// the edit files of its stem, as the stem's only RAW does beside an export (D-154 (7), A18-4).
     static func sharesXMP(_ lead: URL, names: [String]) -> String? {
         let stem = lead.deletingPathExtension().lastPathComponent.lowercased()
         let members = Set(([lead.lastPathComponent] + MediaUnits.companions(ofLead: lead.lastPathComponent, in: names)).map {
             $0.lowercased()
         })
-        return names.first { name in
+        let others = names.filter { name in
             let lowered = name.lowercased()
             return (name as NSString).deletingPathExtension.lowercased() == stem && !members.contains(lowered)
                 && MediaUnits.takesPartInUnits(name) && !MediaUnits.sideExtensions.contains((name as NSString).pathExtension.lowercased())
         }
+        return MediaUnits.ownsEditFiles(members, besides: others) ? nil : others.first
     }
 
     /// The folder holding all of these.
@@ -321,7 +323,7 @@ extension OperationJournal {
             throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey:
                 "“\(file.lastPathComponent)” changed while it was being edited, so it was left as it is. Try again"])
         }
-        let identity = AccountFolderRecord.number(of: file)
+        let identity = FileOps.identity(of: file)
         try Self.carryAttributes(from: file, to: copy)
         // Hashed before the swap: the copy is complete and checked; the file's own content just before it is replaced.
         let sha = try FileHasher.sha256(of: copy)
@@ -400,7 +402,7 @@ extension OperationJournal {
         // Its metadata file is written again too, as a new file: Undo and Redo know it by its new number as well, so it
         // goes back with its photo (audit 2026-12-14-3, D-137).
         let sidecar = Sidecar.sidecarURL(for: file)
-        let sidecarWas = AccountFolderRecord.number(of: sidecar)
+        let sidecarWas = FileOps.identity(of: sidecar)
         Self.updateMetadataChecksum(of: file, to: sha)
         if sidecarWas != nil { noteReplaced(sidecar.path, was: sidecarWas, in: &entry) }
         // Read afresh (a URL keeps values it read before): what a scan will compare against.
@@ -515,7 +517,7 @@ extension OperationJournal {
         // A Redo of a `.xmp` step whose field the `.xmp` did not hold before: it must not hold it now either, or a newer
         // edit gave it a value (audit 2026-11-21-6, A6-1).
         let added = again != nil && isXMP ? values.fields.subtracting(expecting.fields) : []
-        guard isSame(path, in: entry), now.agrees(with: expecting), now.fields.isDisjoint(with: added) else {
+        guard isSame(path, in: entry, byNumber: true), now.agrees(with: expecting), now.fields.isDisjoint(with: added) else {
             report.skipped.append(fm.fileExists(atPath: path) ? "“\(name)” was changed since, so it was left as it is."
                 : "“\(name)” is no longer there.")
             return false

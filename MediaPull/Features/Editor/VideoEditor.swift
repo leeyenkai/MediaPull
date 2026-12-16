@@ -39,7 +39,10 @@ final class VideoEditorModel: UnsavedEditing {
 
     var app: AppModel { .shared }
     var isLibraryFile: Bool { if case .file = request.subject { true } else { false } }
-    var hasNameChange: Bool { name.trimmingCharacters(in: .whitespacesAndNewlines) != originalName }
+    // Compared as typed, so a name the field cannot hold as it is (a trailing space) is no change (D-157 verification).
+    var hasNameChange: Bool {
+        name.trimmingCharacters(in: .whitespacesAndNewlines) != originalName.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
     var hasUnsavedChanges: Bool { hasNameChange || selection != nil }
 
     private var cleanName: String {
@@ -53,7 +56,7 @@ final class VideoEditorModel: UnsavedEditing {
         switch request.subject {
         case let .file(url):
             sourceFile = url
-            openedIdentity = AccountFolderRecord.number(of: url)
+            openedIdentity = FileOps.identity(of: url)
             originalName = url.deletingPathExtension().lastPathComponent
             fileExtension = url.pathExtension
         case let .item(id):
@@ -106,7 +109,7 @@ final class VideoEditorModel: UnsavedEditing {
     func saveFrame() async {
         guard let sourceFile, let stage else { return }
         // A still of the video on screen, never of another that took its name (audit 20, A20-m3).
-        if case let .file(url) = request.subject, openedIdentity != nil, AccountFolderRecord.number(of: url) != openedIdentity {
+        if case let .file(url) = request.subject, !FileOps.isStill(url, openedIdentity) {
             fail(Self.changedMessage(url))
             return
         }
@@ -176,7 +179,7 @@ final class VideoEditorModel: UnsavedEditing {
     /// Writes the selected part next to the original (a copy) or in its place (the original goes to the Trash).
     func saveTrim(replacing: Bool) async {
         guard let sourceFile, let selection else { return }
-        if case let .file(url) = request.subject, openedIdentity != nil, AccountFolderRecord.number(of: url) != openedIdentity {
+        if case let .file(url) = request.subject, !FileOps.isStill(url, openedIdentity) {
             fail(Self.changedMessage(url))
             return
         }
@@ -191,7 +194,9 @@ final class VideoEditorModel: UnsavedEditing {
             case let .file(url):
                 let folder = url.deletingLastPathComponent()
                 let stem = replacing ? cleanName : (hasNameChange ? cleanName : "\(cleanName)_trimmed")
-                let wanted = folder.appendingPathComponent(FileNaming.fileName(stem: stem, ext: url.pathExtension))
+                // A Replace with no new name keeps the original's own name, even one the editor would not make (a colon).
+                let wanted = replacing && !hasNameChange ? url
+                    : folder.appendingPathComponent(FileNaming.fileName(stem: stem, ext: url.pathExtension))
                 let metadata = try await Self.metadata(from: url, for: trimmed, values: [
                     "duration": .double((length * 1000).rounded() / 1000), "edited": .bool(true),
                     "trimmed_from": .doubles([(selection.lowerBound * 1000).rounded() / 1000,
@@ -237,7 +242,7 @@ final class VideoEditorModel: UnsavedEditing {
     func rename() {
         guard case let .file(url) = request.subject, hasNameChange else { return }
         // Never another file that took the opened file's name (audit 19, C19-m4).
-        if openedIdentity != nil, AccountFolderRecord.number(of: url) != openedIdentity {
+        if !FileOps.isStill(url, openedIdentity) {
             fail(Self.changedMessage(url))
             return
         }

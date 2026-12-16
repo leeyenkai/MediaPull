@@ -223,7 +223,9 @@ final class Audit2026Dec16Round15Tests: XCTestCase {
     func testAVideoOfThePhotosNameDoesNotShareItsXMP() {
         let raw = URL(fileURLWithPath: "/x/P.CR3")
         XCTAssertNil(OperationJournal.sharesXMP(raw, names: ["P.CR3", "P.MP4", "P.m4a"]))
-        XCTAssertEqual(OperationJournal.sharesXMP(raw, names: ["P.CR3", "P.png"]), "P.png")
+        // A RAW owns its `.xmp` beside an export of its name (A18-4); two photos of a name share one.
+        XCTAssertNil(OperationJournal.sharesXMP(raw, names: ["P.CR3", "P.png"]))
+        XCTAssertEqual(OperationJournal.sharesXMP(URL(fileURLWithPath: "/x/P.jpg"), names: ["P.jpg", "P.png", "P.MP4"]), "P.png")
     }
 
     /// F16-1: Undo of a Replace puts the original back though an export of its name was beside it all along; a photo of

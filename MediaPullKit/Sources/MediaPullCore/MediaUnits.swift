@@ -127,6 +127,16 @@ public enum MediaUnits {
         return none || own.contains(where: isRAW)
     }
 
+    /// Whether the shot of `name` (with its unit, among the names of its folder) reads the `.xmp` of its stem: not beside
+    /// another shot of the stem that is a RAW while it holds none, the RAW owning the edit files (D-154 (7), A18-4). Shots of
+    /// a stem with no RAW all read one, as before.
+    public static func readsEditFiles(of name: String, in names: [String]) -> Bool {
+        let own = units(in: names).first { $0.lead == name || $0.members.contains(name) }.map { [$0.lead] + $0.members } ?? [name]
+        let nameStem = stem(name)
+        let raws = names.filter { !own.contains($0) && stem($0) == nameStem && MediaFormat.rawExtensions.contains(ext($0)) }
+        return ownsEditFiles(own, besides: raws)
+    }
+
     /// The names among `names` that travel with another of them (members, edit files, metadata files of media): what a
     /// plan or a drop leaves out because its lead carries it. Every file that is not an edit file leads its own (A13-2,
     /// round 14, A14-4).

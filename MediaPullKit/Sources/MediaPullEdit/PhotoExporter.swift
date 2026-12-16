@@ -151,12 +151,13 @@ public enum PhotoExporter {
     }
 
     /// The photo's `.xmp` lies over its own values (R-4502), cleared ones included: a location removed there is not
-    /// exported, a date shifted there is.
+    /// exported, a date shifted there is. Never a RAW's beside an export of its name (A18-4).
     static func overlayXMP(of source: URL, on properties: inout [CFString: Any], settings: ExportSettings) {
         let stem = source.deletingPathExtension()
         guard let xmp = ["xmp", "XMP"].lazy.map({ stem.appendingPathExtension($0) }).first(where: {
             FileManager.default.fileExists(atPath: $0.path)
-        }), let values = MetadataWriter.values(ofXMPAt: xmp) else { return }
+        }), MediaUnits.readsEditFiles(of: source.lastPathComponent, in: (try? FileManager.default.contentsOfDirectory(
+            atPath: source.deletingLastPathComponent().path)) ?? []), let values = MetadataWriter.values(ofXMPAt: xmp) else { return }
         var iptc = properties[kCGImagePropertyIPTCDictionary] as? [CFString: Any] ?? [:]
         if values.fields.contains(.rating) { iptc[kCGImagePropertyIPTCStarRating] = values.rating }
         if values.fields.contains(.keywords) { iptc[kCGImagePropertyIPTCKeywords] = values.keywords }
