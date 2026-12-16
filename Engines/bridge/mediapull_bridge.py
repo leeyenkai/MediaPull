@@ -1255,8 +1255,11 @@ def op_supports(request):
         extr = None
     if extr is not None and extr.category not in NON_SITE_CATEGORIES:
         choices, defaults = content_choices(extr)
+        # The site's own cookie domain, so a link on another of its domains (twitter.com for x.com) uses its sign-in
+        # (I20-3).
         found = {"category": extr.category, "subcategory": extr.subcategory,
                  "basecategory": getattr(extr, "basecategory", "") or "", "root": getattr(extr, "root", None),
+                 "cookies_domain": getattr(extr, "cookies_domain", None) or None,
                  "choices": choices, "defaults": defaults}
     EMITTER.emit("supports", url=url, supported=found is not None, **(found or {}))
     EMITTER.emit("done", status="completed", counts={})
@@ -1531,7 +1534,9 @@ def op_stream(request):
                 emitted["count"] += 1
             return [], info
 
-    extras_skip = bool((request.get("extras") or {}).get("skip_ids"))
+    extras = request.get("extras") or {}
+    extras_skip = bool(extras.get("skip_ids"))
+    narrowed = bool(extras.get("playlist_items") or extras.get("date_after") or extras.get("date_before"))
     options = stream_options(request, staging, StreamLogger(playlist), progress)
     try:
         with yt_dlp.YoutubeDL(options) as ydl:
@@ -1548,6 +1553,9 @@ def op_stream(request):
         finish("partial" if STATE["errors"] else "completed", {"files": emitted["count"]})
     elif extras_skip and not STATE["errors"]:
         # A Retry that found every video saved already has nothing to do: done, not failed (audit 17, C17-m3).
+        finish("completed", {"files": 0})
+    elif narrowed and not STATE["errors"]:
+        # A range or date window that matched nothing is done, with nothing to retry (I16-4).
         finish("completed", {"files": 0})
     else:
         message = STATE["errors"][-1] if STATE["errors"] else "The stream could not be downloaded."

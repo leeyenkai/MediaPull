@@ -104,7 +104,7 @@ public enum VideoDownloadFormat: String, CaseIterable, Sendable, Hashable {
         case .h264MP4: "H.264 and AAC, never converted. Sites often offer H.264 only up to 1080p."
         case .originalMP4: "The best video exactly as the site sends it (often AV1 or VP9) in an MP4 file. May not play in QuickTime."
         case .webm: "VP9 or AV1 with Opus audio, exactly as sent. Saved without a metadata file in Archive folders."
-        case .audioM4A: "The best AAC audio track, no video. Saved without a metadata file in Archive folders."
+        case .audioM4A: "The site's own AAC audio track, exactly as sent, with no video. Saved without a metadata file in Archive folders."
         }
     }
 
@@ -133,6 +133,15 @@ public enum VideoDownloadFormat: String, CaseIterable, Sendable, Hashable {
         case .webm: return video.filter { $0.ext == "webm" }
         case .audioM4A: return []
         }
+    }
+
+    /// Whether this choice can download anything from these formats: a video choice needs a video of its kind; audio only
+    /// needs an audio track of its own in AAC, which is what its selector takes (I16-3).
+    public func isOffered(in formats: [VideoFormatInfo], policy: VideoCodecPolicy = .highestReencodeIfNeeded,
+                          av1Decodable: Bool = true) -> Bool
+    {
+        if isAudioOnly { return formats.contains { $0.isAudioOnly && !$0.drm && ($0.ext == "m4a" || $0.acodec.hasPrefix("mp4a")) } }
+        return !heights(in: formats, policy: policy, av1Decodable: av1Decodable).isEmpty
     }
 
     /// Resolutions (heights) offered for this choice, highest first.
@@ -219,6 +228,20 @@ public enum VideoDownloadFormat: String, CaseIterable, Sendable, Hashable {
         guard self == .bestMP4, policy == .highestReencodeIfNeeded,
               let video = chosenVideo(in: formats, height: height, policy: policy, av1Decodable: av1Decodable) else { return false }
         return !["h264", "hevc"].contains(video.codecFamily)
+    }
+}
+
+/// The upload dates a playlist download keeps, as yt-dlp reads them (YYYYMMDD), whole days and the earlier first
+/// whichever way round they were picked, as `InstagramDateWindow.bounds` orders a custom window (I20-4).
+public enum VideoDates {
+    public static func window(_ one: Date, _ other: Date, timeZone: TimeZone = .current) -> (after: String, before: String) {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "yyyyMMdd"
+        let first = formatter.string(from: one), second = formatter.string(from: other)
+        return (min(first, second), max(first, second))
     }
 }
 

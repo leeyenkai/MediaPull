@@ -50,6 +50,8 @@ class MadeUpIE(InfoExtractor):
         if problem:
             raise ExtractorError(problem, expected=True)
         info = {"id": video, "title": video, "url": "madeup-media://" + video, "ext": "mp4"}
+        if SITE.get("dates"):
+            info["upload_date"] = SITE["dates"][video]
         if SITE.get("subtitles"):
             info["subtitles"] = {lang: [{"url": "madeup-media://sub-" + lang + "-" + video, "ext": "vtt"}]
                                  for lang in SITE.get("languages", ["en"])}
@@ -159,6 +161,24 @@ def test_a_single_video_that_can_never_download_offers_no_retry():
     assert [(e["code"], e["fatal"]) for e in errors] == [("unavailable", False), ("unavailable", True)], errors
     _, errors = run("madeup://a", False, problems={"a": "HTTP Error 500"})
     assert [(e["code"], e["fatal"]) for e in errors] == [("download_failed", False), ("download_failed", True)], errors
+
+
+def test_a_range_or_dates_matching_nothing_is_done():
+    """I16-4: a playlist range or date window that matches no video ends done, with no error to retry; one that matches
+    some downloads those."""
+    files, errors = run("madeup://list", True, {"playlist_items": "10-12"})
+    assert files == [] and errors == [], (files, errors)
+    done = [fields for kind, fields in LAST if kind == "done"]
+    assert done and done[-1].get("status") == "completed", done
+    dates = {name: f"2020010{index + 1}" for index, name in enumerate("abcdef")}
+    files, errors = run("madeup://list", True, {"date_after": "20240101", "date_before": "20241231"}, dates=dates)
+    assert files == [] and errors == [], (files, errors)
+    assert [fields for kind, fields in LAST if kind == "done"][-1].get("status") == "completed", LAST
+    files, _ = run("madeup://list", True, {"date_after": "20200102", "date_before": "20200103"}, dates=dates)
+    assert files == ["b", "c"], files
+    # With no range or dates, nothing downloaded is still a failure.
+    _, errors = run("madeup://list", True, {}, videos=[])
+    assert [(e["code"], e["fatal"]) for e in errors] == [("download_failed", True)], errors
 
 
 if __name__ == "__main__":

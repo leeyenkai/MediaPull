@@ -250,7 +250,8 @@ public enum BridgeEvent: Sendable {
             }
             return .supports(SiteInfo(category: category, subcategory: string("subcategory") ?? "",
                                       baseCategory: string("basecategory") ?? "", root: string("root").flatMap(URL.init(string:)),
-                                      choices: strings("choices"), defaults: strings("defaults")))
+                                      cookiesDomain: string("cookies_domain"), choices: strings("choices"),
+                                      defaults: strings("defaults")))
         case "done":
             var errors: [String] = []
             if case let .array(list) = value["errors"] ?? .null { errors = list.compactMap(\.string) }
@@ -268,18 +269,26 @@ public struct SiteInfo: Sendable, Equatable {
     public var subcategory: String
     public var baseCategory: String
     public var root: URL?
+    /// The domain the site keeps its sign-in cookies on, when the engine names one (".x.com" for a twitter.com link).
+    public var cookiesDomain: String?
     public var choices: [String]
     public var defaults: [String]
 
-    public init(category: String, subcategory: String, baseCategory: String = "", root: URL? = nil, choices: [String] = [],
-                defaults: [String] = [])
+    public init(category: String, subcategory: String, baseCategory: String = "", root: URL? = nil, cookiesDomain: String? = nil,
+                choices: [String] = [], defaults: [String] = [])
     {
         self.category = category
         self.subcategory = subcategory
         self.baseCategory = baseCategory
         self.root = root
+        self.cookiesDomain = cookiesDomain
         self.choices = choices
         self.defaults = defaults
+    }
+
+    /// The registrable domains whose sign-in a download of `address` takes: the site's own, then the address's (I20-3).
+    public func cookieDomains(for address: URL) -> [String] {
+        CookieDomains.domains(address: address, site: [cookiesDomain, root?.host])
     }
 }
 
