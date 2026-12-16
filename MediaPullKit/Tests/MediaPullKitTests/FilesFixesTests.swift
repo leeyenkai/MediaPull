@@ -373,6 +373,9 @@ final class FilesFixesTests: XCTestCase {
         let names = try FileManager.default.contentsOfDirectory(atPath: s.path)
         XCTAssertFalse(names.contains { $0.hasPrefix(".") }, "\(names) \(entry.failures)")
         XCTAssertEqual(Set(names), ["1.HEIC", "2.png", "2 2.HEIC", "2 2.MOV"], "\(entry.failures)")
+        // F22-1: a note, not a failure, so Organise keeps the rename and says what it did.
+        XCTAssertEqual(entry.failures, [])
+        XCTAssertEqual(entry.notes?.count, 1)
     }
 
     /// B22-4: a swap rename of videos whose name a save took during the run leaves nothing hidden either.

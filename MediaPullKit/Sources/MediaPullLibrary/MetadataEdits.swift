@@ -53,11 +53,12 @@ public extension OperationJournal {
     }
 
     /// The values MediaPull shows for an item: its file's, with its `.xmp` over them (R-4502).
-    static func currentValues(of lead: URL, place: MetadataPlace) -> MetadataValues {
+    /// `names`: the folder's names, when the caller has them (a batch lists each folder once, F22-2).
+    static func currentValues(of lead: URL, place: MetadataPlace, names known: [String]? = nil) -> MetadataValues {
         let own = MetadataWriter.values(of: lead)
         guard let xmp = place.xmp else { return own }
         // A RAW's `.xmp` is the RAW's alone: an export of its name shows its own values, as the listing does (A21-1).
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: lead.deletingLastPathComponent().path)) ?? []
+        let names = known ?? (try? FileManager.default.contentsOfDirectory(atPath: lead.deletingLastPathComponent().path)) ?? []
         guard MediaUnits.readsEditFiles(of: lead.lastPathComponent, in: names),
               let over = MetadataWriter.values(ofXMPAt: xmp) else { return own }
         return own.merging(over)
@@ -114,7 +115,7 @@ public extension OperationJournal {
                     + "to both. Rename one of them first.")
                 continue
             }
-            let current = Self.currentValues(of: lead, place: place)
+            let current = Self.currentValues(of: lead, place: place, names: names)
             // Written in place, each member that holds the values is judged on its own (R-4501, audit A3-7).
             let changes = place.xmp == nil && place.files.count > 1
                 ? place.files.contains { edit.apply(to: MetadataWriter.values(of: $0)) != nil }

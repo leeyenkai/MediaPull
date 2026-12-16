@@ -68,6 +68,8 @@ public struct JournalEntry: Codable, Sendable, Identifiable, Hashable {
     /// in its folder; lowercased path to identity): Undo and Redo never count one as another photo while it is that same
     /// file, as for a Replace's shots (audit 2026-12-16-18, A18-3). Nil for older journals.
     public var besideShots: [String: String]?
+    /// What a run did that the person should know, though nothing failed: a name taken since that got a free one (F22-1).
+    public var notes: [String]?
     /// Folders copied without their files' post identity (F20-2): Redo copies them so again.
     public var withoutIdentity: Set<String>?
 
@@ -306,8 +308,8 @@ public actor OperationJournal {
                         number += 1
                         if number > 999 { throw refused ?? CocoaError(.fileWriteFileExists) }
                     }
-                    entry.failures.append("\(wanted.lastPathComponent) was taken since, so it was given the name "
-                        + "\(move.destination.lastPathComponent).")
+                    entry.notes = (entry.notes ?? []) + ["\(wanted.lastPathComponent) was taken since, so it was given the name "
+                        + "\(move.destination.lastPathComponent)."]
                 }
                 switch move.kind {
                 case .move:

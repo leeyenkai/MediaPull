@@ -958,7 +958,7 @@ final class OrganiseModel {
             }
             guard let self else { return }
             self.message = entry.failures.isEmpty
-                ? "\(plan.title): done. ⌘Z undoes it."
+                ? (["\(plan.title): done. ⌘Z undoes it."] + (entry.notes ?? []).prefix(3)).joined(separator: "\n")
                 : entry.failures.prefix(3).joined(separator: "\n")
             // A plan that changed nothing (its folder went away since the preview) leaves nothing to undo.
             if !entry.steps.isEmpty { self.window?.registerUndo(entry) }
