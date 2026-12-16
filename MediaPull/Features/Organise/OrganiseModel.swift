@@ -1186,6 +1186,9 @@ final class OrganiseModel {
                         .joined(separator: " ")
                 }
             }
+            if kind == .date || kind == .event, let byFileDate = SortRules.fileDateNote(files) {
+                note = [note, byFileDate].compactMap { $0 }.joined(separator: " ")
+            }
             if missing > 0, kind != .date, kind != .source, kind != .event {
                 note = [note, "\(missing) file\(missing == 1 ? " is" : "s are") not analysed yet and will go to Unsorted."]
                     .compactMap { $0 }

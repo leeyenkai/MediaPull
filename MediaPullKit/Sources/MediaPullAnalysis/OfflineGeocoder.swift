@@ -55,12 +55,16 @@ public final class OfflineGeocoder: Sendable {
         return 2 * r * asin(min(1, sqrt(h)))
     }
 
-    /// The nearest place within 50 km, leaning slightly towards larger places when several are close.
+    /// The nearest place within 50 km (R-3605). The table also lists parts of cities (Paris 16 Passy, Kabukicho), so a place
+    /// in the same region with ten times the nearest's people or more is named instead when the nearest lies within its
+    /// reach, about where those people live (√population / 250 km, 5.8 km for Paris): a photo at the Eiffel Tower is in
+    /// Paris. Nothing else leans to larger places (audit 2026-12-16-13, E13-3).
     public func place(latitude: Double, longitude: Double) -> PlaceName? {
         guard (-90 ... 90).contains(latitude), (-180 ... 180).contains(longitude) else { return nil }
         let latSpan = 1
         let lonSpan = Int(ceil(0.5 / max(0.05, cos(latitude * .pi / 180)))) + 1
-        var best: (score: Double, index: Int)?
+        var nearest: (distance: Double, index: Int)?
+        var nearby: [Int] = []
         for dLat in -latSpan ... latSpan {
             for dLon in -lonSpan ... lonSpan {
                 guard let list = cells[Self.cell(latitude + Double(dLat), longitude + Double(dLon))] else { continue }
@@ -68,16 +72,24 @@ public final class OfflineGeocoder: Sendable {
                     let p = places[Int(i)]
                     let d = Self.distanceKm(latitude, longitude, Double(p.lat), Double(p.lon))
                     guard d <= Self.maximumDistance else { continue }
-                    let score = d - 2.5 * log10(Double(max(p.population, 1)))
-                    if best == nil || score < best!.score {
-                        best = (score, Int(i))
+                    nearby.append(Int(i))
+                    if nearest == nil || d < nearest!.distance {
+                        nearest = (d, Int(i))
                     }
                 }
             }
         }
-        guard let index = best?.index else { return nil }
-        let p = places[index]
-        return PlaceName(city: p.name, region: p.region.isEmpty ? nil : p.region, country: p.country)
+        guard let nearest else { return nil }
+        let first = places[nearest.index]
+        var chosen = first
+        for index in nearby {
+            let p = places[index]
+            guard p.population > chosen.population, Int64(p.population) >= 10 * Int64(max(first.population, 1)),
+                  p.region == first.region, p.country == first.country else { continue }
+            let reach = Double(p.population).squareRoot() / 250
+            if Self.distanceKm(Double(first.lat), Double(first.lon), Double(p.lat), Double(p.lon)) <= reach { chosen = p }
+        }
+        return PlaceName(city: chosen.name, region: chosen.region.isEmpty ? nil : chosen.region, country: chosen.country)
     }
 
     /// Places whose name starts with `text` (any case or accent), largest first: to set a photo's location without a map
