@@ -286,6 +286,8 @@ public struct MediaVariant: Identifiable, Hashable, Sendable {
     /// D-145). A video source is never a guess: unmeasured, it counts as the size playing (D-145). Every sighting counts,
     /// whichever came first (S14-1, as D-149 (6)).
     public var sizeIsGuessed: Bool {
+        // A sound or a video is never a guess: it has no picture size a guess could promise (D-145; S21-3).
+        if format?.kind == .audio || format?.kind == .video { return false }
         let seen = seenAs.union([origin])
         if isDerived || seen.contains(.link) { return true }
         guard declaredWidth == nil else { return false }

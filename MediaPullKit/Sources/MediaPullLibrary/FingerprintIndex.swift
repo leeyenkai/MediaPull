@@ -186,7 +186,22 @@ public actor FingerprintIndex {
             if !(listings[key]?.bySize[Int64(size)]?.contains(url.path) ?? false) {
                 listings[key]?.bySize[Int64(size), default: []].append(url.path)
             }
-            if listing.folders[parent] != nil { listings[key]?.folders[parent] = Self.modified(parent) }
+            // The folder's new date is taken only when the file just placed is the one media file it gained since it was
+            // listed; any other change lists the scope again (S21-4). Metadata files and folders are not listed.
+            guard listing.folders[parent] != nil else { continue }
+            // A listing's paths and the placed file's folder may be spelled through /private or not: the folder is resolved
+            // once, never each path, so a large folder stays cheap (S19-3).
+            var parents: Set<String> = [parent, URL(fileURLWithPath: parent).resolvingSymlinksInPath().path]
+            parents.insert(parent.hasPrefix("/private/") ? String(parent.dropFirst("/private".count)) : "/private" + parent)
+            let known = Set((listings[key]?.bySize.values.joined() ?? listing.bySize.values.joined())
+                .filter { parents.contains(($0 as NSString).deletingLastPathComponent) }.map { ($0 as NSString).lastPathComponent })
+            let now = Set(((try? FileManager.default.contentsOfDirectory(atPath: parent)) ?? [])
+                .filter { !$0.hasPrefix(".") && Self.mediaExtensions.contains(($0 as NSString).pathExtension.lowercased()) })
+            if now == known.union([url.lastPathComponent]) {
+                listings[key]?.folders[parent] = Self.modified(parent)
+            } else {
+                listings[key] = nil
+            }
         }
         dirty = true
         scheduleSave()

@@ -207,7 +207,9 @@ final class SavingFixesTests: XCTestCase {
         try ImageWriter.write(picture, type: "com.microsoft.bmp", to: bitmap)
         let originalSHA = try FileHasher.sha256(of: bitmap)
         let listed = await Self.items(#"{"u":"/source.bmp","k":"img","w":64,"h":48}"#)
-        let item = try XCTUnwrap(listed.first)
+        // The lookup is for videos and sounds (S21-7), whose re-encodes differ; a picture stands in for one here.
+        var item = try XCTUnwrap(listed.first)
+        item.kind = .video
         let target = SaveTarget(folder: root, layout: .plain, autoSubfolders: false)
         func saveStaged(_ index: FingerprintIndex) async throws -> SaveOutcome {
             let copy = staging.appendingPathComponent("\(UUID().uuidString).bmp")
@@ -247,6 +249,31 @@ final class SavingFixesTests: XCTestCase {
 
     /// A scope is listed once for a run of saves: a file MediaPull places joins the listing, and a change made outside
     /// MediaPull lists it again, so nothing is missed.
+    /// S21-4: a file added outside MediaPull before a save places its own is still found: the placing never hides it.
+    func testAFileAddedOutsideBeforeASavePlacesIsStillFound() async throws {
+        let root = try folder()
+        try Data(repeating: 1, count: 300).write(to: root.appendingPathComponent("a.jpg"))
+        let index = FingerprintIndex(storeURL: nil)
+        func sha(_ url: URL) throws -> String { try FileHasher.sha256(of: url) }
+        _ = await index.duplicate(sha256: "none", size: 300, in: root, recursive: false)
+        let outside = root.appendingPathComponent("outside.jpg")
+        try Data(repeating: 2, count: 400).write(to: outside)
+        let placed = root.appendingPathComponent("placed.jpg")
+        try Data(repeating: 3, count: 500).write(to: placed)
+        await index.record(placed, sha256: try sha(placed))
+        let found = await index.duplicate(sha256: try sha(outside), size: 400, in: root, recursive: false)
+        XCTAssertEqual(found?.lastPathComponent, "outside.jpg")
+    }
+
+    /// S21-3: a sound also linked is not a guess, so it never outranks the element's other sources.
+    func testALinkedSoundIsNoGuess() {
+        var linked = MediaVariant(id: "mp3", url: URL(string: "https://e.com/song.mp3")!, format: .mp3, origin: .audio)
+        linked.seenAs.insert(.link)
+        XCTAssertFalse(linked.sizeIsGuessed)
+        let picture = MediaVariant(id: "p", url: URL(string: "https://e.com/full.jpg")!, format: .jpeg, origin: .link)
+        XCTAssertTrue(picture.sizeIsGuessed)
+    }
+
     func testAFolderIsListedOnceForARunOfSaves() async throws {
         let root = try folder()
         for index in 0 ..< 40 {
@@ -379,15 +406,15 @@ final class SavingFixesTests: XCTestCase {
 
     // MARK: A15-2
 
-    /// A version busy only at its check is still downloaded before it can hold its item: when it then downloads and is
-    /// larger, it is saved; one busy at its download too still holds the item, and a smaller one never does.
-    func testAVersionBusyAtItsCheckIsStillTried() async throws {
+    /// A15-2 taken back (round 21): a version busy at its check that could be larger holds its item for a retry, and no
+    /// smaller file is saved as done (D-148 (2)); one known to be narrower than the file in hand does not.
+    func testAVersionBusyAtItsCheckHoldsItsItemForARetry() async throws {
         let shown = #"{"u":"/p-1000x1000.jpg","k":"img","w":1000,"h":1000,"g":1}"#
         let cases: [(listed: String, width: Int?)] = [
-            (#"{"u":"/slow-1200x900.jpg","k":"srcset","d":"1200w","g":1}"#, 1200),
+            (#"{"u":"/slow-1200x900.jpg","k":"srcset","d":"1200w","g":1}"#, nil),
             (#"{"u":"/busy-1200x900.jpg","k":"srcset","d":"1200w","g":1}"#, nil),
             (#"{"u":"/slow-800x600.jpg","k":"srcset","d":"800w","g":1}"#, 1000),
-            (#"{"u":"/lost-1200x900.jpg","k":"srcset","d":"1200w","g":1}"#, 1000),
+            (#"{"u":"/lost-1200x900.jpg","k":"srcset","d":"1200w","g":1}"#, nil),
         ]
         for entry in cases {
             let (_, outcome, _) = try await Self.save(entry.listed + "," + shown, in: try folder())
@@ -453,7 +480,8 @@ final class RecoveringProtocol: URLProtocol, @unchecked Sendable {
     override func stopLoading() {}
 }
 
-/// B21-1: a video's larger source that was busy at its check, then downloads, is saved over the smaller one held for it.
+/// B21-1, S21-2: a video whose other source was busy at its check is never saved smaller as done, whichever source is the
+/// larger: the item waits for a retry (D-148 (2)).
 final class BusyVideoSourceTests: XCTestCase {
     static func clip(width: Int, height: Int) async throws -> Data {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("clip-\(UUID().uuidString).mp4")
@@ -476,7 +504,7 @@ final class BusyVideoSourceTests: XCTestCase {
         return try Data(contentsOf: url)
     }
 
-    func testABusyLargerVideoSourceThatDownloadsIsSaved() async throws {
+    func testAVideoWithASourceBusyAtItsCheckWaitsForARetry() async throws {
         VideoProtocol.files = ["/busyv-1080.mp4": try await Self.clip(width: 1920, height: 1080),
                                "/v-720.mp4": try await Self.clip(width: 1280, height: 720)]
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("R21-\(UUID().uuidString)", isDirectory: true)
@@ -496,9 +524,8 @@ final class BusyVideoSourceTests: XCTestCase {
                                     engine: nil)
         let outcomes = await pipeline.save([item], target: SaveTarget(folder: root, layout: .plain, autoSubfolders: false),
                                            settings: SaveSettings(), context: SaveContext()) { _ in }
-        let saved = try XCTUnwrap(outcomes[item.id]?.url, "\(String(describing: outcomes[item.id]))")
-        let size = await LocalVideoInfo.load(saved).size
-        XCTAssertEqual(size?.width, 1920)
+        XCTAssertNil(outcomes[item.id]?.url, "\(String(describing: outcomes[item.id]))")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path).filter { $0.hasSuffix(".mp4") }, [])
     }
 }
 

@@ -191,13 +191,11 @@ public final class SavePipeline: Sendable {
             return outcome
         }
         if item.flags.contains(.protected) { return finish(.failed(SaveFailure.protected.localizedDescription)) }
-        var attempts = Self.attemptOrder(item, engineAvailable: engine != nil)
+        let attempts = Self.attemptOrder(item, engineAvailable: engine != nil)
         guard !attempts.isEmpty else {
             return finish(.failed(item.variants.contains(where: \.requiresEngine) ? SaveFailure.needsEngine.localizedDescription
                 : "No downloadable version was found."))
         }
-        // A version whose check was busy is downloaded before it can hold its item (A15-2).
-        attempts += item.variants.filter { variant in busy.contains(variant.id) && !attempts.contains { $0.id == variant.id } }
         // The widest raster version the page lists, measured or by its listed width: a guessed version that downloads
         // narrower is held and the next listed version decides (D-145 (2) below); a listed width is a promise, not a size
         // (audit 2026-12-15-8, A8-1, A8-4).
@@ -211,7 +209,7 @@ public final class SavePipeline: Sendable {
         var inHand = false
         var held: (file: URL, source: URL?, modified: Date?, pixels: Int, width: Int, variant: MediaVariant)?
         let workDirectory = job.appendingPathComponent("convert", isDirectory: true)
-        for (position, variant) in attempts.enumerated() {
+        for variant in attempts {
             if Task.isCancelled { return finish(.failed("Cancelled.")) }
             do {
                 var (file, source, modified) = try await acquire(variant, item: item, context: context, job: job) { fraction in
@@ -237,29 +235,18 @@ public final class SavePipeline: Sendable {
                     }
                 }
                 var saving = variant
-                // A video's own file says its size too, so a held smaller source never wins over it unmeasured (B21-1).
-                var fileSize = analysis.map { PixelSize(width: $0.width, height: $0.height) }
-                let isVideo = VariantRanker.isVideoSource(variant) || item.kind == .video
-                if fileSize == nil, isVideo { fileSize = await LocalVideoInfo.load(file).size }
-                var size = fileSize ?? variant.pixelSize
+                var size = analysis.map { PixelSize(width: $0.width, height: $0.height) } ?? variant.pixelSize
                 if !guessed || analysis == nil, let guess = held {
                     held = nil
-                    if (fileSize?.pixels ?? (isVideo ? .max : 0)) <= guess.pixels {
+                    if (analysis.map { $0.width * $0.height } ?? 0) <= guess.pixels {
                         (file, source, modified) = (guess.file, guess.source, guess.modified)
                         saving = guess.variant
                         size = PixelSize(width: guess.width, height: guess.pixels / max(guess.width, 1))
                     }
                 }
-                if Self.largerBusy(busy, in: item, saving: saving, size: size) {
-                    // Busy only at its check, a version still to be tried may download: the file in hand waits for it,
-                    // and the larger is saved (A15-2, D-148 (2)).
-                    let untried = Set(attempts[(position + 1)...].map(\.id))
-                    guard let size, !Self.largerBusy(busy.subtracting(untried), in: item, saving: saving, size: size) else {
-                        return finish(.failed(Self.busyMessage))
-                    }
-                    held = (file, source, modified, size.pixels, size.width, saving)
-                    continue
-                }
+                // A version that failed for a while and could be larger holds the item for a retry (D-148 (2)); the A15-2
+                // change that held the file in hand for it was taken back after two regressions (round 21, B21-1, S21-2).
+                if Self.largerBusy(busy, in: item, saving: saving, size: size) { return finish(.failed(Self.busyMessage)) }
                 let original = await convertedBefore(file, item: item, target: target, settings: settings)
                 if let existing = original.existing {
                     return finish(.duplicate(existing), "Already saved as \(existing.lastPathComponent)", saved: saving)
@@ -419,6 +406,9 @@ public final class SavePipeline: Sendable {
         -> (sha256: String?, existing: URL?)
     {
         guard let sha = try? FileHasher.sha256(of: file) else { return (nil, nil) }
+        // Only a video or sound: a picture's conversion gives the same bytes again and is found by them, so a changed
+        // conversion setting (keep WebP) is followed for pictures (S21-7).
+        guard item.kind == .video || item.kind == .audio else { return (sha, nil) }
         let (scope, recursive) = Self.duplicateScope(of: ArchivePlanner.folder(for: item, target: target, settings: settings),
                                                      target: target, item: item)
         return (sha, await index.convertedCopy(of: sha, in: scope, recursive: recursive))

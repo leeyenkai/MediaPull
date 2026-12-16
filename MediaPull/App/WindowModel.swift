@@ -1289,7 +1289,8 @@ final class WindowModel: Identifiable, MediaGridOwner {
     func blobData(for items: [MediaItem]) async -> [String: Data] {
         var inline: [String: Data] = [:]
         for item in items {
-            guard let url = item.best?.url, url.scheme == "blob" else { continue }
+            // The item's page-made version wherever it stands in the save's order, so a gone best falls back to it (S21-5).
+            guard let url = SavePipeline.attemptOrder(item).first(where: { $0.url.scheme == "blob" })?.url else { continue }
             if let data = await readBlob(url, of: item) { inline[item.id] = data }
         }
         return inline
