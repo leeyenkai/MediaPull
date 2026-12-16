@@ -330,9 +330,10 @@ public enum VariantRanker {
             if chosen.isDerived, chosen.pixelSize == nil {
                 return "Probably the full-size original (worked out from the address; checked before saving)."
             }
-            if chosen.origin == .link, chosen.pixelSize == nil { return "The full-size file the page links to." }
+            let seen = chosen.seenAs.union([chosen.origin])
+            if seen.contains(.link), chosen.pixelSize == nil { return "The full-size file the page links to." }
             if chosen.sizeIsGuessed, chosen.pixelSize == nil {
-                return chosen.origin == .lazy ? "Probably the full-size picture the page loads later (checked before saving)."
+                return seen.contains(.lazy) ? "Probably the full-size picture the page loads later (checked before saving)."
                     : "Probably the full-size picture the page names (checked before saving)."
             }
             if chosen.sizeIsUnknown { return "A version the page lists whose size is not known yet (checked before saving)." }

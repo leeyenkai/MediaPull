@@ -733,7 +733,7 @@ final class AppModel {
                     switch event {
                     case let .started(id):
                         job.currentItem = items.first { $0.id == id }?.best?.url.lastPathComponent
-                    case let .finished(id, outcome, note):
+                    case let .finished(id, outcome, note, _):
                         switch outcome {
                         case .saved: job.saved += 1
                         case .duplicate: job.duplicates += 1
@@ -756,9 +756,6 @@ final class AppModel {
                     done.compactMapValues { outcome in outcome.url.flatMap { FileStamp(of: $0) } }
                 }.value
                 window?.savedStamps.merge(stamps) { _, new in new }
-                for item in batch.items where stamps[item.id] != nil {
-                    window?.savedVersions[item.id] = item.bestID
-                }
                 if let accountFolder = batch.folder, let account = batch.account {
                     let keys = Set(batch.items.filter { done[$0.id]?.url != nil }.compactMap { $0.source.engine?.key })
                     if !keys.isEmpty {

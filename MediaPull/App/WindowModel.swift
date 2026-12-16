@@ -556,19 +556,25 @@ final class WindowModel: Identifiable, MediaGridOwner {
             }
             targets += others.prefix(4)
         }
-        for variant in targets where !probing.contains(variant.id) {
+        // Per item: a version another item holds too (a CDN rule's original) is checked once by the prober, and an item that
+        // came after still takes the answer (S16-4).
+        for variant in targets where !probing.contains(item.id + "\u{0}" + variant.id) {
             guard let scheme = variant.url.scheme, ["http", "https", "data"].contains(scheme) else { continue }
-            probing.insert(variant.id)
+            probing.insert(item.id + "\u{0}" + variant.id)
             let context = requestContext(for: variant.url, item: item)
             let prober = app.prober
             let ingestor = ingestor
             let itemID = item.id
+            let retries = Self.probeRetries
+            // A check answered for a while only is tried again later, a few times at most (B14-1).
             Task.detached(priority: .utility) {
-                let result = await prober.probe(variant, context: context)
+                let result = await prober.probe(variant, context: context, retryingAfter: retries)
                 await ingestor.apply(probe: result, itemID: itemID, variantID: variant.id)
             }
         }
     }
+
+    nonisolated static let probeRetries: [Duration] = [.seconds(30), .seconds(120), .seconds(600)]
 
     private func probeAllUnknown() {
         var count = 0
@@ -621,7 +627,9 @@ final class WindowModel: Identifiable, MediaGridOwner {
         switch event {
         case let .started(id): states[id] = .saving(nil)
         case let .progress(id, fraction): states[id] = .saving(fraction)
-        case let .finished(id, outcome, _):
+        case let .finished(id, outcome, _, variantID):
+            // The version the save measured and saved, not the one this window thought best when it asked (A17-4, B20-1).
+            if outcome.isSuccess { savedVersions[id] = variantID }
             switch outcome {
             case let .saved(url): states[id] = .saved(url)
             case let .duplicate(url): states[id] = .duplicate(url)
@@ -1269,9 +1277,17 @@ final class WindowModel: Identifiable, MediaGridOwner {
         var inline: [String: Data] = [:]
         for item in items {
             guard let url = item.best?.url, url.scheme == "blob" else { continue }
-            if let data = await tab(showing: item.source.pageURL).readBlob(url) { inline[item.id] = data }
+            if let data = await readBlob(url, of: item) { inline[item.id] = data }
         }
         return inline
+    }
+
+    /// A `blob:` address read in the frame its item came from: a page-made picture inside another site's frame can be
+    /// read only there (S18-1).
+    func readBlob(_ url: URL, of item: MediaItem) async -> Data? {
+        let web = item.source.web
+        let frame = web?.isMainFrame == false ? web?.frameURL : nil
+        return await tab(showing: item.source.pageURL).readBlob(url, frameURL: frame)
     }
 
     /// Writes one item where Finder asked, after downloading and converting it (SPEC R-1801).
@@ -1334,9 +1350,28 @@ final class WindowModel: Identifiable, MediaGridOwner {
         if let local = item.variants.first(where: { $0.url.isFileURL && FileManager.default.fileExists(atPath: $0.url.path) }) {
             return local.url
         }
-        let candidates = SavePipeline.attemptOrder(item).filter { $0.url.scheme == "https" || $0.url.scheme == "http" }
-        guard let variant = candidates.first else { return nil }
+        // An inline or page-made picture is written from its own bytes, never passed over for the page's spacer (S20-1).
+        guard let variant = SavePipeline.previewVariant(item) else { return nil }
         let folder = Self.previewCache
+        let scheme = variant.url.scheme?.lowercased() ?? ""
+        if scheme == "data" || scheme == "blob" {
+            let read = scheme == "blob" ? await readBlob(variant.url, of: item) : nil
+            let address = variant.url, name = ShortHash.of(variant.id)
+            return await Task.detached(priority: .userInitiated) { () -> URL? in
+                guard let data = read ?? SavePipeline.decodeDataURI(address.absoluteString), !data.isEmpty,
+                      let format = Sniffer.sniff(data).format
+                else { return nil }
+                let file = folder.appendingPathComponent(name + "." + format.fileExtension)
+                do {
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                    try data.write(to: file, options: .atomic)
+                    return file
+                } catch {
+                    return nil
+                }
+            }.value
+        }
+        guard scheme == "https" || scheme == "http" else { return nil }
         let ext = variant.format?.fileExtension ?? (variant.url.pathExtension.isEmpty ? "jpg" : variant.url.pathExtension)
         let file = folder.appendingPathComponent(ShortHash.of(variant.id) + "." + ext)
         if FileManager.default.fileExists(atPath: file.path) { return file }

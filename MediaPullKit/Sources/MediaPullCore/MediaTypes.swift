@@ -283,12 +283,14 @@ public struct MediaVariant: Identifiable, Hashable, Sendable {
     /// A picture whose size is a guess until it is measured: a CDN rule's original, a link to a media file, a lazy-load
     /// address, a meta tag's or a fetched picture with no listed width (an og:image, a preloaded original, S9-1). It ranks
     /// first until measured, and a save compares it with the next version when it turns out narrower (D-143, D-144,
-    /// D-145). A video source is never a guess: unmeasured, it counts as the size playing (D-145).
+    /// D-145). A video source is never a guess: unmeasured, it counts as the size playing (D-145). Every sighting counts,
+    /// whichever came first (S14-1, as D-149 (6)).
     public var sizeIsGuessed: Bool {
-        if isDerived || origin == .link { return true }
+        let seen = seenAs.union([origin])
+        if isDerived || seen.contains(.link) { return true }
         guard declaredWidth == nil else { return false }
-        if origin == .lazy { return true }
-        return (origin == .meta || origin == .network) && (format?.kind == .image || format?.kind == .animatedImage)
+        if seen.contains(.lazy) { return true }
+        return !seen.isDisjoint(with: [.meta, .network]) && (format?.kind == .image || format?.kind == .animatedImage)
     }
     /// An address with no format named that is a picture's: anything but a `blob:` (never measured) that was seen as a
     /// picture at least once, whatever it was seen as first (A18-5; S19-1, D-149 (6)).
@@ -503,8 +505,9 @@ public struct MediaItem: Identifiable, Sendable {
         best?.byteCount ?? bestConfirmed?.byteCount
     }
 
+    /// The best version's format, unknown until named or probed: never a placeholder's beside it (S18-2).
     public var displayFormat: MediaFormat? {
-        best?.format ?? bestConfirmed?.format ?? variants.compactMap(\.format).first
+        best?.format ?? bestConfirmed?.format
     }
 
     public var host: String {

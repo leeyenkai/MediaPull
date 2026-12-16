@@ -23,7 +23,9 @@ public enum SaveOutcome: Sendable, Equatable {
 public enum SaveEvent: Sendable {
     case started(itemID: String)
     case progress(itemID: String, fraction: Double?)
-    case finished(itemID: String, outcome: SaveOutcome, note: String?)
+    /// `variantID` names the version a save measured and saved (or found already saved), which may not be the best the
+    /// window knew of when it asked (A17-4, B20-1).
+    case finished(itemID: String, outcome: SaveOutcome, note: String?, variantID: String? = nil)
 }
 
 /// Downloads that only an engine can do: DASH video, HLS or DASH streams, refreshed Instagram URLs.
@@ -184,16 +186,18 @@ public final class SavePipeline: Sendable {
         let job = workDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try? FileManager.default.createDirectory(at: job, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: job) }
-        func finish(_ outcome: SaveOutcome, _ note: String? = nil) -> SaveOutcome {
-            events(.finished(itemID: item.id, outcome: outcome, note: note))
+        func finish(_ outcome: SaveOutcome, _ note: String? = nil, saved variant: MediaVariant? = nil) -> SaveOutcome {
+            events(.finished(itemID: item.id, outcome: outcome, note: note, variantID: outcome.isSuccess ? variant?.id : nil))
             return outcome
         }
         if item.flags.contains(.protected) { return finish(.failed(SaveFailure.protected.localizedDescription)) }
-        let attempts = Self.attemptOrder(item, engineAvailable: engine != nil)
+        var attempts = Self.attemptOrder(item, engineAvailable: engine != nil)
         guard !attempts.isEmpty else {
             return finish(.failed(item.variants.contains(where: \.requiresEngine) ? SaveFailure.needsEngine.localizedDescription
                 : "No downloadable version was found."))
         }
+        // A version whose check was busy is downloaded before it can hold its item (A15-2).
+        attempts += item.variants.filter { variant in busy.contains(variant.id) && !attempts.contains { $0.id == variant.id } }
         // The widest raster version the page lists, measured or by its listed width: a guessed version that downloads
         // narrower is held and the next listed version decides (D-145 (2) below); a listed width is a promise, not a size
         // (audit 2026-12-15-8, A8-1, A8-4).
@@ -207,7 +211,7 @@ public final class SavePipeline: Sendable {
         var inHand = false
         var held: (file: URL, source: URL?, modified: Date?, pixels: Int, width: Int, variant: MediaVariant)?
         let workDirectory = job.appendingPathComponent("convert", isDirectory: true)
-        for variant in attempts {
+        for (position, variant) in attempts.enumerated() {
             if Task.isCancelled { return finish(.failed("Cancelled.")) }
             do {
                 var (file, source, modified) = try await acquire(variant, item: item, context: context, job: job) { fraction in
@@ -242,7 +246,20 @@ public final class SavePipeline: Sendable {
                         size = PixelSize(width: guess.width, height: guess.pixels / max(guess.width, 1))
                     }
                 }
-                if Self.largerBusy(busy, in: item, saving: saving, size: size) { return finish(.failed(Self.busyMessage)) }
+                if Self.largerBusy(busy, in: item, saving: saving, size: size) {
+                    // Busy only at its check, a version still to be tried may download: the file in hand waits for it,
+                    // and the larger is saved (A15-2, D-148 (2)).
+                    let untried = Set(attempts[(position + 1)...].map(\.id))
+                    guard let size, !Self.largerBusy(busy.subtracting(untried), in: item, saving: saving, size: size) else {
+                        return finish(.failed(Self.busyMessage))
+                    }
+                    held = (file, source, modified, size.pixels, size.width, saving)
+                    continue
+                }
+                let original = await convertedBefore(file, item: item, target: target, settings: settings)
+                if let existing = original.existing {
+                    return finish(.duplicate(existing), "Already saved as \(existing.lastPathComponent)", saved: saving)
+                }
                 let conversion: ConversionResult
                 do {
                     conversion = try await converter.convert(file, policy: settings.conversion, layout: target.layout,
@@ -254,8 +271,8 @@ public final class SavePipeline: Sendable {
                 }
                 let (outcome, note) = await finalize(conversion, item: item, sourceURL: source, lastModified: modified, target: target,
                                                      settings: settings, index: index, saveDate: saveDate,
-                                                     nameOverride: context.nameOverrides[item.id])
-                return finish(outcome, note)
+                                                     nameOverride: context.nameOverrides[item.id], original: original.sha256.map { (file, $0) })
+                return finish(outcome, note, saved: saving)
             } catch {
                 if error as? GateError == .cancelled || error is CancellationError { return finish(.failed("Cancelled.")) }
                 lastError = error
@@ -278,13 +295,20 @@ public final class SavePipeline: Sendable {
         {
             return finish(.failed(Self.busyMessage))
         }
-        if let held, let conversion = try? await converter.convert(held.file, policy: settings.conversion, layout: target.layout,
-                                                                   workDirectory: workDirectory)
-        {
-            let (outcome, note) = await finalize(conversion, item: item, sourceURL: held.source, lastModified: held.modified,
-                                                 target: target, settings: settings, index: index, saveDate: saveDate,
-                                                 nameOverride: context.nameOverrides[item.id])
-            return finish(outcome, note)
+        if let held {
+            let original = await convertedBefore(held.file, item: item, target: target, settings: settings)
+            if let existing = original.existing {
+                return finish(.duplicate(existing), "Already saved as \(existing.lastPathComponent)", saved: held.variant)
+            }
+            if let conversion = try? await converter.convert(held.file, policy: settings.conversion, layout: target.layout,
+                                                             workDirectory: workDirectory)
+            {
+                let (outcome, note) = await finalize(conversion, item: item, sourceURL: held.source, lastModified: held.modified,
+                                                     target: target, settings: settings, index: index, saveDate: saveDate,
+                                                     nameOverride: context.nameOverrides[item.id],
+                                                     original: original.sha256.map { (held.file, $0) })
+                return finish(outcome, note, saved: held.variant)
+            }
         }
         // Nothing converted cleanly: keep a video in its original codec rather than lose it, unless a busy version could be
         // larger (S13-3).
@@ -301,13 +325,22 @@ public final class SavePipeline: Sendable {
                                                      lastModified: undecodable.modified, target: target, settings: settings, index: index,
                                                      saveDate: saveDate, nameOverride: context.nameOverrides[item.id])
                 note = "Kept the original codec because this Mac cannot convert it" + (note.map { ". \($0)" } ?? "")
-                return finish(outcome, note)
+                return finish(outcome, note, saved: undecodable.variant)
             }
         }
         // The site's own reason when nothing was in hand to save instead (B13-2).
         if !busy.isEmpty, inHand { return finish(.failed(Self.busyMessage)) }
         if let issue = lastError as? ConversionIssue, issue.isSkip { return finish(.skipped(issue.localizedDescription)) }
         return finish(.failed(lastError.localizedDescription))
+    }
+
+    static func unreadableMessage(_ item: MediaItem) -> String {
+        let noun = switch item.kind {
+        case .image, .animatedImage, .vector: "picture"
+        case .video, .stream: "video"
+        case .audio: "sound"
+        }
+        return "MediaPull cannot read this \(noun) from the page."
     }
 
     static let busyMessage = "A larger version could not be fetched just now, so a smaller one was not saved instead. Try again later."
@@ -348,6 +381,8 @@ public final class SavePipeline: Sendable {
             try? FileManager.default.removeItem(at: file)
         }
         let workDirectory = job.appendingPathComponent("convert", isDirectory: true)
+        let original = await convertedBefore(file, item: item, target: target, settings: settings)
+        if let existing = original.existing { return (.duplicate(existing), "Already saved as \(existing.lastPathComponent)") }
         var conversion: ConversionResult
         do {
             conversion = try await converter.convert(file, policy: settings.conversion, layout: target.layout, workDirectory: workDirectory)
@@ -367,10 +402,22 @@ public final class SavePipeline: Sendable {
             return (.failed(error.localizedDescription), nil)
         }
         let result = await finalize(conversion, item: item, sourceURL: item.best?.url, lastModified: nil, target: target,
-                                    settings: settings, index: index, saveDate: Date(), nameOverride: nameOverride)
+                                    settings: settings, index: index, saveDate: Date(), nameOverride: nameOverride,
+                                    original: original.sha256.map { (file, $0) })
         // Batched: rewriting the whole index after every file of a long pull wrote gigabytes (audit 3, A3-m8).
         await self.index.saveSoon()
         return result
+    }
+
+    /// The download's checksum, and a file in the save's duplicate scope saved earlier from the same download with other
+    /// content (converted): a re-encode is not byte-identical, so its own checksum cannot find it (S19-2).
+    func convertedBefore(_ file: URL, item: MediaItem, target: SaveTarget, settings: SaveSettings) async
+        -> (sha256: String?, existing: URL?)
+    {
+        guard let sha = try? FileHasher.sha256(of: file) else { return (nil, nil) }
+        let (scope, recursive) = Self.duplicateScope(of: ArchivePlanner.folder(for: item, target: target, settings: settings),
+                                                     target: target, item: item)
+        return (sha, await index.convertedCopy(of: sha, in: scope, recursive: recursive))
     }
 
     // MARK: Acquire
@@ -392,9 +439,9 @@ public final class SavePipeline: Sendable {
         } else if variant.url.isFileURL {
             try FileManager.default.copyItem(at: variant.url, to: destination)
         } else if variant.url.scheme == "blob" {
-            guard let data = context.inlineData[item.id] else {
-                throw SaveFailure.allVariantsFailed("This media only exists inside the page. Reload the page and try again.")
-            }
+            // Read in the frame that made it before the save (S18-1); one revoked since, or made in a frame that is gone,
+            // cannot be read at all, and reloading would make another.
+            guard let data = context.inlineData[item.id] else { throw SaveFailure.allVariantsFailed(Self.unreadableMessage(item)) }
             try data.write(to: destination)
         } else {
             do {
@@ -440,6 +487,12 @@ public final class SavePipeline: Sendable {
         return order
     }
 
+    /// The version Preview, Quick Look, Copy Image and the editors show: the one a save tries first, whatever its address
+    /// (a `data:` or `blob:` picture too), never a placeholder after it; one only an engine fetches is left to a save (S20-1).
+    public static func previewVariant(_ item: MediaItem) -> MediaVariant? {
+        attemptOrder(item).first { !$0.requiresEngine }
+    }
+
     func request(for variant: MediaVariant, item: MediaItem, context: SaveContext) -> GatedRequest {
         var headers = RequestContext(
             accept: item.kind == .image || item.kind == .animatedImage ? RequestContext.imageAccept : RequestContext.anyAccept,
@@ -462,7 +515,7 @@ public final class SavePipeline: Sendable {
         return .get(variant.url, purpose: .save, context: headers)
     }
 
-    static func decodeDataURI(_ text: String) -> Data? {
+    public static func decodeDataURI(_ text: String) -> Data? {
         guard let comma = text.firstIndex(of: ",") else { return nil }
         let header = text[..<comma]
         let payload = String(text[text.index(after: comma)...])
@@ -481,7 +534,8 @@ public final class SavePipeline: Sendable {
     // MARK: Finalize
 
     func finalize(_ conversion: ConversionResult, item: MediaItem, sourceURL: URL?, lastModified: Date?, target: SaveTarget,
-                  settings: SaveSettings, index: Int, saveDate: Date, nameOverride: String? = nil) async -> (SaveOutcome, String?)
+                  settings: SaveSettings, index: Int, saveDate: Date, nameOverride: String? = nil,
+                  original: (file: URL, sha256: String)? = nil) async -> (SaveOutcome, String?)
     {
         let manager = FileManager.default
         // A video or audio format chosen by hand is kept (without a metadata file); everything else follows the layout.
@@ -492,7 +546,8 @@ public final class SavePipeline: Sendable {
         let sha: String
         let size: Int64
         do {
-            sha = try FileHasher.sha256(of: conversion.url)
+            // The download's checksum when it is saved as it came, so a large video is read once.
+            sha = try original.flatMap { $0.file == conversion.url ? $0.sha256 : nil } ?? FileHasher.sha256(of: conversion.url)
             size = Int64((try manager.attributesOfItem(atPath: conversion.url.path)[.size] as? NSNumber)?.int64Value ?? 0)
         } catch {
             return (.failed(error.localizedDescription), nil)
@@ -588,7 +643,7 @@ public final class SavePipeline: Sendable {
                 Self.setWhereFroms(froms, on: placed)
             }
             if target.layout == .archive, !writesSidecar {
-                await self.index.record(placed, sha256: sha)
+                await self.index.record(placed, sha256: sha, original: original?.sha256)
                 return (.saved(placed), "Saved without a metadata file: \(info.format.label) is outside the archive's formats.")
             }
             if writesSidecar {
@@ -599,7 +654,7 @@ public final class SavePipeline: Sendable {
                     return (.saved(placed), "Saved, but the metadata file could not be written.")
                 }
             }
-            await self.index.record(placed, sha256: sha)
+            await self.index.record(placed, sha256: sha, original: original?.sha256)
             return (.saved(placed), conversion.note)
         }
     }

@@ -87,10 +87,16 @@ public extension MediaItem {
             }
         }
         variants[index] = variant
-        if let format = variant.format, variant.check == .verified, index == variants.firstIndex(where: { $0.id == bestID }) {
-            if format == .gif, kind == .image { kind = .animatedImage }
-        }
+        rank()
+    }
+
+    /// Chooses the best version again, and a page item's kind with it: the kind follows the best version once its format
+    /// is known, named or probed, so neither an `og:video` first seen without a format nor a GIF spacer before the photo
+    /// decides it (S15-2, S20-2). An engine says its items' kind itself.
+    mutating func rank() {
         bestID = VariantRanker.best(variants)
+        guard case .web = source, let format = best?.format else { return }
+        kind = format.kind == .image ? (format == .gif ? .animatedImage : .image) : format.kind
     }
 }
 
@@ -324,7 +330,7 @@ public actor ExtractionIngestor {
         if let groupItem, let sharedOwner, sharedOwner != groupItem, foreign {
             guard var shared = items[sharedOwner] else { return false }
             add(variant, to: &shared)
-            shared.bestID = VariantRanker.best(shared.variants)
+            shared.rank()
             items[sharedOwner] = shared
             return true
         }
@@ -369,7 +375,7 @@ public actor ExtractionIngestor {
         }
         if var item = items[itemID] {
             addDerived(for: variant, to: &item)
-            item.bestID = VariantRanker.best(item.variants)
+            item.rank()
             items[itemID] = item
             for existing in item.variants {
                 variantOwner[existing.id] = itemID
@@ -563,11 +569,15 @@ public actor ExtractionIngestor {
 
     // MARK: Updates
 
+    /// What a probe learnt, for every item holding that version: a CDN rule can make one original for two items (S16-4).
     public func apply(probe: ProbeResult, itemID: String, variantID: String) {
-        guard !probe.temporary, var item = items[itemID] else { return }
-        item.apply(probe, to: variantID)
-        items[itemID] = item
-        changed()
+        guard !probe.temporary else { return }
+        var holders = items.values.filter { $0.variants.contains { $0.id == variantID } }.map(\.id)
+        if items[itemID] != nil, !holders.contains(itemID) { holders.append(itemID) }
+        for id in holders {
+            items[id]?.apply(probe, to: variantID)
+        }
+        if !holders.isEmpty { changed() }
     }
 
     public func markDuplicate(_ itemID: String) {

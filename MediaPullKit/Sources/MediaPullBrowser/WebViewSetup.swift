@@ -16,10 +16,20 @@ public struct ExtractionMessage: Sendable {
 @MainActor
 public final class ExtractionMessageHandler: NSObject, WKScriptMessageHandler {
     public var onMessage: (ExtractionMessage) -> Void = { _ in }
+    /// The page's other frames that sent batches, by address: a picture a frame made (`blob:`) can be read only there
+    /// (S18-1). Forgotten when the page changes, as its pictures are.
+    private var frames: [String: WKFrameInfo] = [:]
+
+    public func frame(at url: URL) -> WKFrameInfo? { frames[url.absoluteString] }
+
+    public func forgetFrames() { frames.removeAll() }
 
     public func userContentController(_: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let body = message.body as? String else { return }
         let frame = message.frameInfo
+        if !frame.isMainFrame, let url = frame.request.url, frames.count < 500 || frames[url.absoluteString] != nil {
+            frames[url.absoluteString] = frame
+        }
         let origin = frame.securityOrigin
         let originText = origin.host.isEmpty ? nil : "\(origin.protocol)://\(origin.host)\(origin.port == 0 ? "" : ":\(origin.port)")"
         onMessage(ExtractionMessage(json: body, frameURL: frame.request.url, isMainFrame: frame.isMainFrame, origin: originText))
