@@ -60,7 +60,10 @@ nonisolated enum MediaListing {
         // A unit is one entry, its lead (R-4206): members are left out and named on the lead.
         var leads: [String: MediaUnits.Unit] = [:]
         var members = Set<String>()
+        // Names by folder and stem, to tell whose a `.xmp` is (A18-4).
+        var byStem: [String: [String: [String]]] = [:]
         for (folder, items) in Dictionary(grouping: urls, by: { $0.deletingLastPathComponent().path }) {
+            byStem[folder] = Dictionary(grouping: items.map(\.lastPathComponent)) { ($0 as NSString).deletingPathExtension.lowercased() }
             for unit in MediaUnits.units(in: items.map(\.lastPathComponent)) {
                 leads[(folder as NSString).appendingPathComponent(unit.lead)] = unit
                 for member in unit.members {
@@ -83,10 +86,13 @@ nonisolated enum MediaListing {
                 entry.unitMembers = unit.members
             }
             // Its `.xmp`, whose values lie over the file's (R-4502); one look, whatever the case of its extension on most disks.
+            // Never a RAW's beside an export of its name (D-154 (7), A18-4).
             if format.kind == .image {
                 let stem = url.deletingPathExtension()
                 // Lowercase first; `.XMP` too, for a case-sensitive disk.
                 entry.xmp = ["xmp", "XMP"].lazy.map { stem.appendingPathExtension($0) }.first { fm.fileExists(atPath: $0.path) }
+                let shots = byStem[url.deletingLastPathComponent().path]?[stem.lastPathComponent.lowercased()] ?? []
+                if entry.xmp != nil, !MediaUnits.readsEditFiles(of: url.lastPathComponent, in: shots) { entry.xmp = nil }
             }
             entries.append(entry)
         }

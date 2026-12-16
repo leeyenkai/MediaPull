@@ -303,11 +303,31 @@ public enum FileOps {
         return CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: message])
     }
 
-    /// Whether the file at `url` is still the one with `identity` (its volume UUID and file number); nil identity is not
-    /// checked.
+    /// Whether the file at `url` is still the one with `identity`; nil identity is not checked.
     public static func isStill(_ url: URL, _ identity: String?) -> Bool {
-        identity == nil || AccountFolderRecord.number(of: url) == identity
+        guard let identity else { return true }
+        return Self.identity(of: url).map { matches(identity, $0) } ?? false
     }
+
+    /// What a file is: its volume UUID and file number, with its size and modification time; a folder's number alone. A
+    /// drive that gives a new file the number of one deleted (FAT32, exFAT) never passes it for the old one by its number
+    /// alone (audit 2026-12-15-11, F11-3; 2026-12-16-14, F14-3).
+    public static func identity(of url: URL) -> String? {
+        guard let number = AccountFolderRecord.number(of: url) else { return nil }
+        var info = stat()
+        guard stat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return number }
+        return "\(number)#\(info.st_size)@\(info.st_mtimespec.tv_sec)"
+    }
+
+    /// Whether a recorded identity names the file now there (`now`, from `identity(of:)`). One recorded by number alone (by
+    /// an earlier build), or compared `byNumber`, matches on the number.
+    static func matches(_ noted: String, _ now: String, byNumber: Bool = false) -> Bool {
+        if noted == now { return true }
+        guard byNumber || !noted.contains("#") else { return false }
+        return number(noted) == number(now)
+    }
+
+    static func number(_ identity: String) -> Substring { identity.prefix { $0 != "#" } }
 
     /// Moves a file and its metadata file to the Trash. `identity`: the file must still be the one it was, checked just
     /// before it goes. If the metadata file cannot go, the file comes back, so the two stay together.
