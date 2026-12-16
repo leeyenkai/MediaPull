@@ -374,4 +374,21 @@ final class FilesFixesTests: XCTestCase {
         XCTAssertFalse(names.contains { $0.hasPrefix(".") }, "\(names) \(entry.failures)")
         XCTAssertEqual(Set(names), ["1.HEIC", "2.png", "2 2.HEIC", "2 2.MOV"], "\(entry.failures)")
     }
+
+    /// B22-4: a swap rename of videos whose name a save took during the run leaves nothing hidden either.
+    func testASwapRenameOfVideosRacedByASaveLeavesNothingHidden() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("B22-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Data("x".utf8).write(to: dir.appendingPathComponent("x.mp4"))
+        try Data("c1".utf8).write(to: dir.appendingPathComponent("clip 1.mp4"))
+        let plan = FolderOperations.batchRename([dir.appendingPathComponent("x.mp4"), dir.appendingPathComponent("clip 1.mp4")],
+                                                pattern: "clip {n}")
+        try Data("saved".utf8).write(to: dir.appendingPathComponent("clip 2.mp4"))
+        let journal = OperationJournal(folder: dir.appendingPathComponent("journal", isDirectory: true))
+        let entry = await journal.run(plan)
+        let names = try FileManager.default.contentsOfDirectory(atPath: dir.path).filter { $0 != "journal" }
+        XCTAssertFalse(names.contains { $0.hasPrefix(".") }, "\(names) \(entry.failures)")
+        XCTAssertEqual(names.count, 3, "\(names)")
+    }
 }

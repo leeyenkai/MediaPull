@@ -51,7 +51,7 @@ D-158 row; none contradicts an earlier decision. App-target changes were type-ch
 - **Files:** `MediaPullCore/ExtractionIngestor.swift` (`MediaItem.rank()`, used wherever the best is chosen again).
 - **Test:** `testAnItemsKindFollowsItsBestVersion` (table, including an ordinary photo and a sound).
 
-## A17-4, B20-1: The version recorded as saved
+## A17-4, B20-1: The version recorded as saved (amended by D-159 (2): the window records the saved version and the best the save was asked for)
 
 - **Wrong:** the window recorded `item.bestID` (what it thought best when it asked), not the version the save measured
   and saved, so Preview could fetch again and a later Save skipped or re-fetched on the wrong version.
@@ -78,7 +78,7 @@ D-158 row; none contradicts an earlier decision. App-target changes were type-ch
 - **Note:** the lookup does not include the conversion settings: a download converted under one policy is found again
   after the policy changes. Saving it again under the new policy means removing the old file first.
 
-## S19-3: The duplicate check listed the folder on every save
+## S19-3: The duplicate check listed the folder on every save (taken back by D-160: every look-up lists the folder again, as in 1.9.2)
 
 - **Wrong:** `FingerprintIndex.duplicate` listed the whole scope on every save, so saving into a folder of thousands of
   files slowed with each one.
@@ -123,7 +123,7 @@ D-158 row; none contradicts an earlier decision. App-target changes were type-ch
 - **Test:** `testABusyGridCheckIsTriedAgain` (recovers on the third answer; a host that stays busy is asked three times).
 - **Amends:** R-912 ("Results are cached per session": answers that teach something).
 
-## A15-2: A single 429 at a check failed the item
+## A15-2: A single 429 at a check failed the item (taken back by D-159 (1); the rule below no longer holds)
 
 - **Wrong:** a version whose check was busy held its item (D-148 (2)) even when it ranked below the file in hand and
   would have downloaded: the save failed for a retry without trying it.

@@ -245,10 +245,8 @@ final class SavingFixesTests: XCTestCase {
         XCTAssertNil(none, "only within the save's own scope")
     }
 
-    // MARK: S19-3
+    // MARK: S19-3 taken back (D-160): every look-up lists the folder as it is now
 
-    /// A scope is listed once for a run of saves: a file MediaPull places joins the listing, and a change made outside
-    /// MediaPull lists it again, so nothing is missed.
     /// S21-4: a file added outside MediaPull before a save places its own is still found: the placing never hides it.
     func testAFileAddedOutsideBeforeASavePlacesIsStillFound() async throws {
         let root = try folder()
@@ -274,7 +272,8 @@ final class SavingFixesTests: XCTestCase {
         XCTAssertTrue(picture.sizeIsGuessed)
     }
 
-    func testAFolderIsListedOnceForARunOfSaves() async throws {
+    /// Files placed by saves, added outside MediaPull, or in a subfolder of an account folder are all found.
+    func testEverySaveFindsWhatTheFolderHoldsNow() async throws {
         let root = try folder()
         for index in 0 ..< 40 {
             try Data(repeating: UInt8(index), count: 100 + index).write(to: root.appendingPathComponent("f\(index).jpg"))
@@ -291,24 +290,18 @@ final class SavingFixesTests: XCTestCase {
             let found = await index.duplicate(sha256: try sha(known), size: 107, in: root, recursive: false)
             XCTAssertEqual(found?.lastPathComponent, "f7.jpg")
         }
-        var listed = await index.listed
-        XCTAssertEqual(listed, 1)
-        // Placed by a save: found without listing the folder again.
+        // Placed by a save: found.
         let placedData = Data(repeating: 200, count: 5000)
         let placed = root.appendingPathComponent("placed.jpg")
         try placedData.write(to: placed)
         await index.record(placed, sha256: try sha(placedData))
         let foundPlaced = await index.duplicate(sha256: try sha(placedData), size: 5000, in: root, recursive: false)
         XCTAssertEqual(foundPlaced?.lastPathComponent, "placed.jpg")
-        listed = await index.listed
-        XCTAssertEqual(listed, 1)
         // Added outside MediaPull: the folder's date changed, so it is listed again and the file found.
         let outsideData = Data(repeating: 201, count: 6000)
         try outsideData.write(to: root.appendingPathComponent("outside.jpg"))
         let foundOutside = await index.duplicate(sha256: try sha(outsideData), size: 6000, in: root, recursive: false)
         XCTAssertEqual(foundOutside?.lastPathComponent, "outside.jpg")
-        listed = await index.listed
-        XCTAssertEqual(listed, 2)
         // A whole account folder: a file added to a subfolder outside MediaPull is found too.
         let sub = root.appendingPathComponent("posts", isDirectory: true)
         try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)

@@ -273,10 +273,21 @@ public actor OperationJournal {
                 try makeMissingFolders(move.destination.deletingLastPathComponent(), allowed: allowed, entry: &entry)
                 var companions = units.companionMoves(of: move.source, to: move.destination)
                 try Self.refuseLockedUnit(move.source, companions.map(\.from))
+                // A swap's second step is never left under its hidden name: when its name, or a companion's, is taken by
+                // now (another shot of the stem, or any file at the very name), it takes a free name, as Redo does (F21-2,
+                // B22-4).
+                var refused: Error?
                 do {
                     try names.refuseTaken(move, companions: companions)
-                } catch where Self.isTemporary(move.source.path) {
-                    // A swap's second step is never left under its hidden name: it takes a free name, as Redo does (F21-2).
+                } catch {
+                    refused = error
+                }
+                let temporary = Self.isTemporary(move.source.path)
+                if let refused, !temporary { throw refused }
+                let atName = ([(move.source, move.destination)] + companions.map { ($0.from, $0.to) }).contains { from, to in
+                    fm.fileExists(atPath: to.path) && !Self.sameFile(from.path, to.path)
+                }
+                if temporary, refused != nil || atName {
                     let wanted = move.destination
                     let stem = wanted.deletingPathExtension().lastPathComponent, ext = wanted.pathExtension
                     var number = 2
@@ -286,13 +297,14 @@ public actor OperationJournal {
                             .appendingPathComponent(name), kind: move.kind)
                         let freeCompanions = units.companionMoves(of: free.source, to: free.destination)
                         if !fm.fileExists(atPath: free.destination.path),
+                           !freeCompanions.contains(where: { fm.fileExists(atPath: $0.to.path) }),
                            (try? names.refuseTaken(free, companions: freeCompanions)) != nil
                         {
                             (move, companions) = (free, freeCompanions)
                             break
                         }
                         number += 1
-                        if number > 999 { throw error }
+                        if number > 999 { throw refused ?? CocoaError(.fileWriteFileExists) }
                     }
                     entry.failures.append("\(wanted.lastPathComponent) was taken since, so it was given the name "
                         + "\(move.destination.lastPathComponent).")

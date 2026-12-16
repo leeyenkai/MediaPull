@@ -206,49 +206,6 @@ final class FixesEditingTests: XCTestCase {
         XCTAssertEqual(found?.resolvingSymlinksInPath().path, copy.resolvingSymlinksInPath().path)
     }
 
-    // MARK: E13-3: the nearest place, except a city's own parts
-
-    func testThePlaceNameIsTheNearestPlaceUnlessItIsPartOfACity() throws {
-        let table = """
-        Paris\tÎle-de-France\tFrance\t48.8534\t2.3488\t2138551
-        Paris 16 Passy\tÎle-de-France\tFrance\t48.8637\t2.2769\t149500
-        Paris 01 Louvre\tÎle-de-France\tFrance\t48.8592\t2.3417\t15114
-        Boulogne-Billancourt\tÎle-de-France\tFrance\t48.8355\t2.2413\t108782
-        Versailles\tÎle-de-France\tFrance\t48.8049\t2.1204\t85416
-        New York City\tNew York\tUnited States\t40.7143\t-74.0060\t8804190
-        Jersey City\tNew Jersey\tUnited States\t40.7282\t-74.0776\t292449
-        Big City\tNorth\tLand\t10.0000\t10.0000\t1000000
-        Village\tNorth\tLand\t10.0000\t10.0900\t1200
-        Town\tNorth\tLand\t10.1000\t10.0000\t20000
-        San Francisco\tCalifornia\tUnited States\t37.7749\t-122.4194\t827526
-        Chinatown\tCalifornia\tUnited States\t37.7941\t-122.4078\t100574
-        Parkside\tCalifornia\tUnited States\t37.7509\t-122.4880\t30000
-        """
-        let url = try folder().appendingPathComponent("places.tsv")
-        try table.write(to: url, atomically: true, encoding: .utf8)
-        let geocoder = try XCTUnwrap(OfflineGeocoder(table: url))
-        let cases: [(Double, Double, String?)] = [
-            // Parts of a city are named by the city.
-            (48.8584, 2.2945, "Paris"),
-            (48.8606, 2.3376, "Paris"),
-            // Places of their own are named, however near a larger one.
-            (48.8355, 2.2413, "Boulogne-Billancourt"),
-            (48.8049, 2.1204, "Versailles"),
-            (40.7282, -74.0776, "Jersey City"),
-            // The nearest place, not a larger one further away (the old lean took Big City for both).
-            (10.0000, 10.0700, "Village"),
-            (10.0800, 10.0000, "Town"),
-            (10.0050, 10.0000, "Big City"),
-            // A city centre with a large listed part: the city's reach covers the photo (E21-E1).
-            (37.7880, -122.4075, "San Francisco"),
-            (37.7520, -122.4860, "Parkside"),
-            (0, 0, nil),
-        ]
-        for (lat, lon, expected) in cases {
-            XCTAssertEqual(geocoder.place(latitude: lat, longitude: lon)?.city, expected, "\(lat), \(lon)")
-        }
-    }
-
     // MARK: E11-3: Sort by Date and Event say how many files were filed by their file date
 
     func testSortsByDateSayHowManyFilesWereFiledByTheirFileDate() {

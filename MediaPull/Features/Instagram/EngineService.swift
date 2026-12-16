@@ -220,6 +220,12 @@ final class EngineService {
                 pumpInstagram()
                 return
             }
+            // The job it waited for may have hit a checkpoint: nothing asks Instagram again then (R-1114 (5), I22-1).
+            guard canRunInstagram else {
+                lookupErrors[username] = gateMessage ?? "Instagram is not available right now."
+                pumpInstagram()
+                return
+            }
             lookupErrors[username] = nil
         }
         // A lookup is an Instagram request too: pulls wait for it, one at a time (R-1113).

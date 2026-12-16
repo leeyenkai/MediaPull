@@ -767,6 +767,10 @@ final class AppModel {
                     done.compactMapValues { outcome in outcome.url.flatMap { FileStamp(of: $0) } }
                 }.value
                 window?.savedStamps.merge(stamps) { _, new in new }
+                // The best each item had when the save was asked for stands for its file too (E22-2).
+                for item in batch.items where stamps[item.id] != nil {
+                    if let best = item.bestID { window?.savedVersions[item.id, default: []].insert(best) }
+                }
                 if let accountFolder = batch.folder, let account = batch.account {
                     let keys = Set(batch.items.filter { done[$0.id]?.url != nil }.compactMap { $0.source.engine?.key })
                     if !keys.isEmpty {

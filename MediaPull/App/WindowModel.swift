@@ -640,9 +640,9 @@ final class WindowModel: Identifiable, MediaGridOwner {
         case let .started(id): states[id] = .saving(nil)
         case let .progress(id, fraction): states[id] = .saving(fraction)
         case let .finished(id, outcome, _, variantID):
-            // The version the save measured and saved, and the one this window thinks best: both stand for that file, since
-            // what the save measured does not reach the window (A17-4, B20-1, B21-2).
-            if outcome.isSuccess { savedVersions[id] = Set([variantID, itemsByID[id]?.bestID].compactMap(\.self)) }
+            // The version the save measured and saved; the best the save was asked for is added when its batch ends (A17-4,
+            // B20-1, B21-2), never a version that turned up while it ran (E22-2).
+            if outcome.isSuccess { savedVersions[id] = Set([variantID].compactMap(\.self)) }
             switch outcome {
             case let .saved(url): states[id] = .saved(url)
             case let .duplicate(url): states[id] = .duplicate(url)

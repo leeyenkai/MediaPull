@@ -14,10 +14,8 @@ public actor FingerprintIndex {
         var original: String?
     }
 
-    /// A scope's media files by size, so a save into a folder of thousands of files does not list it each time (S19-3).
-    /// It holds while every folder listed keeps its modification date, for a minute at most: a change made outside
-    /// MediaPull lists the scope again, and a missed one (a file rewritten in place, a FAT disk's two-second dates)
-    /// can only save a second copy, never lose a file.
+    /// A scope's media files by size, listed afresh for every look-up, as 1.9.2 did: the cache D-158 kept between saves
+    /// (S19-3) missed changes in three ways in two rounds, and was taken back (D-160).
     struct Listing {
         var folder: String
         var recursive: Bool
@@ -29,7 +27,6 @@ public actor FingerprintIndex {
     private var entries: [String: Entry] = [:]
     /// Paths by the checksum of the download they were converted from.
     private var converted: [String: Set<String>] = [:]
-    private var listings: [String: Listing] = [:]
     /// How many times a scope was listed, for tests.
     private(set) var listed = 0
     private let storeURL: URL?
@@ -112,12 +109,6 @@ public actor FingerprintIndex {
 
     private func listing(of folder: URL, recursive: Bool) -> Listing {
         let top = folder.standardizedFileURL.path
-        let key = top + (recursive ? "\u{0}r" : "\u{0}")
-        if let listing = listings[key], Date().timeIntervalSince(listing.made) < 60,
-           listing.folders.allSatisfy({ Self.modified($0.key) == $0.value })
-        {
-            return listing
-        }
         listed += 1
         let manager = FileManager.default
         var listing = Listing(folder: top, recursive: recursive, bySize: [:], folders: [top: Self.modified(top) ?? 0], made: Date())
@@ -146,9 +137,6 @@ public actor FingerprintIndex {
             else { continue }
             listing.bySize[Int64(size), default: []].append(url.path)
         }
-        // A handful of scopes at a time: each holds a path per file.
-        if listings.count >= 8, let oldest = listings.min(by: { $0.value.made < $1.value.made })?.key { listings[oldest] = nil }
-        listings[key] = listing
         return listing
     }
 
@@ -169,8 +157,7 @@ public actor FingerprintIndex {
         reserved.remove(folder.standardizedFileURL.path + "\u{0}" + sha256)
     }
 
-    /// A file MediaPull has just placed: its checksum, and the download's when it was saved with other content (S19-2). It
-    /// joins the listings it falls in, and its folder's new date is theirs, so the next save need not list it again.
+    /// A file MediaPull has just placed: its checksum, and the download's when it was saved with other content (S19-2).
     public func record(_ url: URL, sha256: String, original: String? = nil) {
         guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
               let size = values.fileSize
@@ -179,30 +166,6 @@ public actor FingerprintIndex {
         entries[url.path] = Entry(size: Int64(size), modified: values.contentModificationDate?.timeIntervalSince1970 ?? 0, sha256: sha256,
                                   original: original)
         if let original { converted[original, default: []].insert(url.path) }
-        let parent = url.deletingLastPathComponent().standardizedFileURL.path
-        for (key, listing) in listings {
-            let top = listing.folder.hasSuffix("/") ? listing.folder : listing.folder + "/"
-            guard parent == listing.folder || listing.recursive && parent.hasPrefix(top) else { continue }
-            if !(listings[key]?.bySize[Int64(size)]?.contains(url.path) ?? false) {
-                listings[key]?.bySize[Int64(size), default: []].append(url.path)
-            }
-            // The folder's new date is taken only when the file just placed is the one media file it gained since it was
-            // listed; any other change lists the scope again (S21-4). Metadata files and folders are not listed.
-            guard listing.folders[parent] != nil else { continue }
-            // A listing's paths and the placed file's folder may be spelled through /private or not: the folder is resolved
-            // once, never each path, so a large folder stays cheap (S19-3).
-            var parents: Set<String> = [parent, URL(fileURLWithPath: parent).resolvingSymlinksInPath().path]
-            parents.insert(parent.hasPrefix("/private/") ? String(parent.dropFirst("/private".count)) : "/private" + parent)
-            let known = Set((listings[key]?.bySize.values.joined() ?? listing.bySize.values.joined())
-                .filter { parents.contains(($0 as NSString).deletingLastPathComponent) }.map { ($0 as NSString).lastPathComponent })
-            let now = Set(((try? FileManager.default.contentsOfDirectory(atPath: parent)) ?? [])
-                .filter { !$0.hasPrefix(".") && Self.mediaExtensions.contains(($0 as NSString).pathExtension.lowercased()) })
-            if now == known.union([url.lastPathComponent]) {
-                listings[key]?.folders[parent] = Self.modified(parent)
-            } else {
-                listings[key] = nil
-            }
-        }
         dirty = true
         scheduleSave()
     }
