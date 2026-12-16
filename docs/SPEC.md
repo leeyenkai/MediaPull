@@ -1,6 +1,6 @@
 # MediaPull Specification
 
-Version 1.9.2: the fixes of the audit of 2026-12-14 to 2026-12-16, 20 rounds, D-135 to D-157. Version 1.9 (implemented: Devices, D-114 to D-118; formats, units and posts, drives, Map & Timeline and photo metadata edits, D-119 to D-126; Edit/Frame, D-127 to D-134), 2026-11-28. Version 1.8: account folder updates, the audit decisions D-77 to D-106, and D-107 to D-113: safe file changes, Save As, notes, file details with a map, post details and profile views
+Version 1.9.3: the open Minors after 1.9.2 fixed, D-158 to D-160, audited in rounds 21 to 23. Version 1.9.2: the fixes of the audit of 2026-12-14 to 2026-12-16, 20 rounds, D-135 to D-157. Version 1.9 (implemented: Devices, D-114 to D-118; formats, units and posts, drives, Map & Timeline and photo metadata edits, D-119 to D-126; Edit/Frame, D-127 to D-134), 2026-11-28. Version 1.8: account folder updates, the audit decisions D-77 to D-106, and D-107 to D-113: safe file changes, Save As, notes, file details with a map, post details and profile views
 
 This document is the source of truth for MediaPull. Code follows the spec; when a request or an implementation detail conflicts with it, the conflict is raised and the spec is updated first.
 

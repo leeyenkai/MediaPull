@@ -14,7 +14,8 @@ Status: version 1.9 implemented: version 1.8, plus formats, units and posts (sec
 Timeline pane (section 44, D-124), photo metadata edits (section 45, D-125, D-126) and the Edit/Frame section (section 46,
 D-127 to D-134: photo adjustments, frames, text and shapes, video and audio editing, export; audited in 14 rounds,
 `docs/audits/2026-11-21-*.md`); 1.9.2 adds the fixes of a 20-round audit of saving, Instagram, files and editing (D-135 to
-D-157, `docs/audits/2026-12-14-*.md` to `2026-12-16-*.md`, ending in two rounds with nothing above Minor); and the Devices section (section 41, D-115 to D-118: phones and cameras over USB, read-only)
+D-157, `docs/audits/2026-12-14-*.md` to `2026-12-16-*.md`, ending in two rounds with nothing above Minor); 1.9.3 fixes the
+open Minors after it (D-158 to D-160, `docs/audits/fixes-*.md`, rounds 21 to 23), four of them taken back to 1.9.2's rule; and the Devices section (section 41, D-115 to D-118: phones and cameras over USB, read-only)
 and Organise parity (D-114: duplicates, analysis progress and a Details tab in Organise); version 1.8 itself (account folder updates, conformance ledger, invariant lints and audit protocol; then FileOps,
 Save As, notes, file details with a map, post details kept and Profile views, D-107 to D-113; on top of 1.7: on-device analysis, Library search and filters, the Organise section, people, Icon, List and Column views). Personal tool, not a public release. See "Implementation status" at the top of the spec for what is verified and what still needs a person (drag and drop, Quick Look, a signed-in Instagram pull and update).
 
