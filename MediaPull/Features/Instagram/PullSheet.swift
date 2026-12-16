@@ -193,6 +193,7 @@ struct InstagramForm: View {
 
     private func estimateText(posts: Int) -> String {
         let estimate = draft.pacing.estimate(posts: posts)
+        // lint:allow unsafe-int an estimate from a post count
         let time = Duration.seconds(max(estimate.seconds, 60))
             .formatted(.units(allowed: [.hours, .minutes], width: .wide, maximumUnitCount: 2))
         return "Whole account: about \(estimate.requests) requests, \(time)"

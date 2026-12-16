@@ -502,7 +502,9 @@ public enum FolderOperations {
             return found
         }
         // Stems the files of this rename have taken, so two of its shots never share one (A10-1).
-        var chosenShots = Set(wanted.filter { keeping.contains(OrganisePlan.key($0.file)) }.map {
+        var chosenShots = Set(wanted.filter {
+            keeping.contains(OrganisePlan.key($0.file)) && MediaUnits.takesPartInUnits($0.file.lastPathComponent)
+        }.map {
             shotKey($0.file.deletingLastPathComponent(), $0.file.deletingPathExtension().lastPathComponent)
         })
         // A unit's other files take the same new name (R-4206), so theirs must be free too.
@@ -525,7 +527,10 @@ public enum FolderOperations {
             var destination = folder.appendingPathComponent(stem + ext)
             var counter = 2
             let suffixes = units.suffixes(of: file).filter { !$0.lowercased().hasSuffix(".json") }
-            while !free(destination, alsoFree: suffixes), OrganisePlan.key(destination) != OrganisePlan.key(file) {
+            // Only a file that keeps its name is let through at it; any other file's own name is vacated, and `free` takes
+            // it unless another file or shot of this rename took it meanwhile (audit 2026-12-16-14, F14-1; -15, F15-1).
+            let keeps = keeping.contains(OrganisePlan.key(file))
+            while !free(destination, alsoFree: suffixes), !(keeps && OrganisePlan.key(destination) == OrganisePlan.key(file)) {
                 destination = folder.appendingPathComponent("\(stem) \(counter)\(ext)")
                 counter += 1
             }
@@ -654,7 +659,8 @@ public enum FolderOperations {
 
 /// The folder each item goes to for the automatic sorts that need no outside knowledge.
 public enum SortRules {
-    /// Folder names follow the Mac's time zone, so a morning photo is filed under its own day, not UTC's.
+    /// Folder names follow the photo's own clock where it says (D-140), else the Mac's time zone, so a morning photo is
+    /// filed under its own day, not UTC's.
     static func formatter(_ format: String, _ timeZone: TimeZone) -> DateFormatter {
         let formatter = DateFormats.utc(format)
         formatter.timeZone = timeZone
@@ -664,7 +670,7 @@ public enum SortRules {
     public static func byDate(_ item: MediaEntry, timeZone: TimeZone = .current) -> [[String]] {
         // Calendar fields, not two formatters per file: sorting thousands of files by date stays quick.
         var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = timeZone
+        calendar.timeZone = item.dateZone ?? timeZone
         let parts = calendar.dateComponents([.year, .month], from: item.date)
         let year = String(format: "%04d", parts.year ?? 0)
         return [[year, year + String(format: "-%02d", parts.month ?? 0)]]
@@ -705,6 +711,9 @@ public enum SortRules {
         var used: [String: Int] = [:]
         for section in query.events(items).reversed() {
             guard let first = section.items.first else { continue }
+            // The event's first photo's own clock names it (D-140).
+            day.timeZone = first.dateZone ?? timeZone
+            year.timeZone = first.dateZone ?? timeZone
             var name = day.string(from: first.date)
             if let city = section.items.compactMap({ $0.record?.place?.city }).first {
                 name += " \(city)"

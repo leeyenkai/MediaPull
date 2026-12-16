@@ -21,9 +21,13 @@ public final class Analyzer: Sendable {
     let audioProbe: MediaFactsReader.AudioProbe?
     let audioHash: (@Sendable (URL) async -> String?)?
 
-    public init(modelsFolder: URL?, audioProbe: MediaFactsReader.AudioProbe? = nil, audioHash: (@Sendable (URL) async -> String?)? = nil) {
+    /// `accurateText` false keeps text recognition fast only, with no probe (self-tests, D-149 (1)).
+    public init(modelsFolder: URL?, audioProbe: MediaFactsReader.AudioProbe? = nil, audioHash: (@Sendable (URL) async -> String?)? = nil,
+                accurateText: Bool = true)
+    {
         self.audioProbe = audioProbe
         self.audioHash = audioHash
+        ocrState.mayProbe = accurateText
         let manifest = modelsFolder.flatMap(ModelManifest.load)
         imageText = modelsFolder.flatMap { folder in manifest?.imageText.flatMap { try? ImageTextEncoder(folder: folder, spec: $0) } }
         faceEncoder = modelsFolder.flatMap { folder in manifest?.face.flatMap { try? FaceEncoder(folder: folder, spec: $0) } }
@@ -32,11 +36,30 @@ public final class Analyzer: Sendable {
         faceDetector = modelsFolder
             .flatMap { folder in manifest?.face?.detector.flatMap { try? FaceDetector(url: folder.appendingPathComponent($0)) } }
         let state = ocrState
-        // Accurate recognition stalls Vision for up to a minute on first use and then fails on macOS 27.0.x (a known system
-        // problem), so it is not tried there; elsewhere fast recognition is used until a probe shows accurate recognition works.
+        // Accurate recognition reads more languages (Chinese, Japanese, Korean, Cyrillic) but its first use compiles a model,
+        // which stalls Vision, and every text request behind it, for a minute or more (longer while another app keeps the
+        // Neural Engine busy), and on macOS 27.0 then fails, so it is not tried there; fast recognition is used until a
+        // probe shows accurate recognition works (R-3603, D-149 (1); a cancelled request does not free Vision).
+        // Where it has failed once, on this very build of the system, it is not tried again at each launch (on 27.2.1 the
+        // probe passes and every picture after it fails, audit 2026-12-16-16, E16-2).
         let version = ProcessInfo.processInfo.operatingSystemVersion
-        if !(version.majorVersion == 27 && version.minorVersion == 0) {
-            Task.detached(priority: .utility) { state.accurateWorks = Self.probeAccurateText() }
+        if accurateText, !(version.majorVersion == 27 && version.minorVersion == 0), !Self.accurateTextFailedOnThisSystem {
+            Task.detached(priority: .utility) {
+                let works = Self.probeAccurateText()
+                state.accurateWorks = works
+                if !works { Self.accurateTextFailedOnThisSystem = true }
+            }
+        }
+    }
+
+    /// Whether accurate recognition has failed on this build of the system (the app's defaults; a system update
+    /// tries it again).
+    static var accurateTextFailedOnThisSystem: Bool {
+        get { UserDefaults.standard.string(forKey: "AccurateTextFailedOn") == ProcessInfo.processInfo.operatingSystemVersionString }
+        set {
+            if newValue {
+                UserDefaults.standard.set(ProcessInfo.processInfo.operatingSystemVersionString, forKey: "AccurateTextFailedOn")
+            }
         }
     }
 
@@ -164,14 +187,21 @@ public final class Analyzer: Sendable {
             return (request.results ?? []).compactMap { $0.topCandidates(1).first }.filter { $0.confidence >= 0.3 }.map(\.string)
         }
         var lines: [String]?
+        var accurateFailed = false
         if ocrState.accurateWorks {
             lines = run(.accurate)
-            if lines == nil {
-                ocrState.accurateWorks = false
-            }
+            accurateFailed = lines == nil
         }
         if lines == nil {
             lines = run(.fast)
+            // A picture accurate mode cannot read (a thin strip, a spacer) says nothing about the system: the probe picture
+            // is read again, and accurate mode is given up, and the build remembered, only if it fails too (E17-1,
+            // replacing the per-picture tests of E15-1 and E16-2).
+            let mayProbe = ocrState.mayProbe
+            if accurateFailed, !(mayProbe && ocrState.probe()) {
+                ocrState.accurateWorks = false
+                if mayProbe { Self.accurateTextFailedOnThisSystem = true }
+            }
         }
         let text = (lines ?? []).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
         return text.isEmpty ? nil : String(text.prefix(4000))
@@ -185,9 +215,21 @@ public final class Analyzer: Sendable {
 final class OCRState: @unchecked Sendable {
     private let lock = NSLock()
     private var works = false
+    private var prober: @Sendable () -> Bool = { Analyzer.probeAccurateText() }
+    private var probes = false
+    /// Whether accurate recognition may be probed and a failure remembered (not in self-tests, D-149 (1)).
+    var mayProbe: Bool {
+        get { lock.withLock { probes } }
+        set { lock.withLock { probes = newValue } }
+    }
     var accurateWorks: Bool {
         get { lock.withLock { works } }
         set { lock.withLock { works = newValue } }
+    }
+    /// Reads the probe picture in accurate mode again (replaceable in tests).
+    var probe: @Sendable () -> Bool {
+        get { lock.withLock { prober } }
+        set { lock.withLock { prober = newValue } }
     }
 }
 

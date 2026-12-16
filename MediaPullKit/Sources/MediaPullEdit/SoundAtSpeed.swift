@@ -37,7 +37,8 @@ public enum SoundAtSpeed {
         let output = AVAssetReaderAudioMixOutput(audioTracks: tracks, audioSettings: settings)
         output.audioTimePitchAlgorithm = .spectral
         reader.add(output)
-        let wanted = Int64((try await composition.load(.duration).seconds * rate).rounded())
+        // An indefinite length is NaN (D-136).
+        let wanted = Int64(SafeNumber.int((try await composition.load(.duration).seconds * rate).rounded(), in: 0 ... 1 << 40) ?? 0)
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("MediaPull-sound-\(UUID().uuidString).caf")
         var kept = false
         defer { if !kept { try? FileManager.default.removeItem(at: url) } }
@@ -68,7 +69,7 @@ public enum SoundAtSpeed {
             guard let block = sample.dataBuffer else { continue }
             let frames = Int64(min(CMSampleBufferGetNumSamples(sample), CMBlockBufferGetDataLength(block) / frameBytes))
             // Every sample at its time: silence up to where a buffer starts, never a sample twice.
-            let start = Int64((sample.presentationTimeStamp.seconds * rate).rounded())
+            let start = Int64(SafeNumber.int((sample.presentationTimeStamp.seconds * rate).rounded(), in: 0 ... 1 << 40) ?? 0)
             while written < min(start, wanted) { try write(min(65536, min(start, wanted) - written), from: nil, at: 0) }
             let skip = max(0, written - start)
             let count = min(frames - skip, wanted - written)

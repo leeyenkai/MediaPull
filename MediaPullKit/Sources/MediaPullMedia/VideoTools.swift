@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreGraphics
 import Foundation
+import MediaPullCore
 
 public enum VideoToolsError: LocalizedError {
     case unreadable
@@ -20,7 +21,7 @@ public enum VideoTools {
     public static func duration(of url: URL) async -> Double? {
         let asset = AVURLAsset(url: url)
         guard let duration = try? await asset.load(.duration), duration.isNumeric else { return nil }
-        return duration.seconds
+        return SafeNumber.seconds(duration.seconds)
     }
 
     /// The frame shown at `seconds`, at the video's full resolution with its rotation applied.
@@ -50,12 +51,38 @@ public enum VideoTools {
             end: CMTime(seconds: end, preferredTimescale: 60000)
         )
         session.shouldOptimizeForNetworkUse = true
-        let type: AVFileType = output.pathExtension.lowercased() == "mov" ? .mov : .mp4
+        // The capture date and place go along, a movie header's date included (audit 2026-12-14-5, E1).
+        session.metadata = await keptMetadata(asset)
+        // A `.qt` movie is a QuickTime movie too: it stays one (audit 2026-12-15-7, E7-4).
+        let type: AVFileType = MediaFormat.fromExtension(output.pathExtension.lowercased()) == .mov ? .mov : .mp4
         try? FileManager.default.removeItem(at: output)
         do {
             try await session.export(to: output, as: type)
         } catch {
             throw VideoToolsError.cannotTrim(error.localizedDescription)
         }
+    }
+
+    /// The original's metadata to keep, with what `metadata` leaves out of an MP4: the capture date of the movie header and
+    /// a location in user data (as Android phones write it), so an edited copy keeps its date (audit 2026-11-21-3, C3-6).
+    public static func keptMetadata(_ asset: AVURLAsset) async -> [AVMetadataItem] {
+        var kept = (try? await asset.load(.metadata)) ?? []
+        let identifiers = Set(kept.compactMap(\.identifier))
+        if let formats = try? await asset.load(.availableMetadataFormats), formats.contains(.quickTimeUserData) {
+            let userData = (try? await asset.loadMetadata(for: .quickTimeUserData)) ?? []
+            kept += userData.filter { item in
+                guard let identifier = item.identifier, !identifiers.contains(identifier) else { return false }
+                return identifier == .quickTimeUserDataLocationISO6709
+            }
+        }
+        if !kept.contains(where: { $0.commonKey == .commonKeyCreationDate }), let date = try? await asset.load(.creationDate),
+           let value = try? await date.load(.value)
+        {
+            let item = AVMutableMetadataItem()
+            item.identifier = .commonIdentifierCreationDate
+            item.value = value
+            kept.append(item)
+        }
+        return kept
     }
 }

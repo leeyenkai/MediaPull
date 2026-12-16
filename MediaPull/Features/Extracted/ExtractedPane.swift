@@ -421,6 +421,7 @@ struct QuickFilterBar: View {
                 return Double(Self.stops.lastIndex { $0 <= value } ?? 0)
             },
             set: { index in
+                // lint:allow unsafe-int a slider position
                 let value = Self.stops[max(0, min(Self.stops.count - 1, Int(index.rounded())))]
                 model.filter.minLongSide = value == 0 ? nil : value
             }

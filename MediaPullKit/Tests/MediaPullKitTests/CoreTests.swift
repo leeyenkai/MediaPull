@@ -455,7 +455,7 @@ final class VideoDownloadTests: XCTestCase {
 
     func testSelectorsSizesAndConversion() {
         XCTAssertEqual(VideoDownloadFormat.h264MP4.selector(height: 720).format,
-                       "bv*[vcodec^=avc1][height<=720]+ba[acodec^=mp4a]/b[vcodec^=avc1][height<=720]")
+                       "bv*[vcodec~='^(avc|h264)'][height<=720]+ba[acodec^=mp4a]/b[vcodec~='^(avc|h264)'][height<=720]")
         XCTAssertEqual(VideoDownloadFormat.bestMP4.selector(height: nil).format, "bv*+ba/b")
         // Audit round 1 (A6): the video setting decides, with the resolution limit on every alternative.
         let compatible = VideoDownloadFormat.bestMP4.selector(height: 1080, policy: .highestCompatible).format

@@ -92,8 +92,9 @@ final class VideoEditorModel: UnsavedEditing {
     }
 
     static func timestamp(_ seconds: Double, forFileName: Bool = false) -> String {
-        let total = max(0, seconds)
-        let minutes = Int(total) / 60
+        // Rounded to the millisecond first, so 59.9996 s is 1:00.000, never 0:60.000 (as `FileNaming.frameStem`, E10-3).
+        let total = (min(max(0, seconds.isFinite ? seconds : 0), SafeNumber.maxSeconds) * 1000).rounded() / 1000
+        let minutes = (SafeNumber.int(total, in: 0 ... Int(SafeNumber.maxSeconds)) ?? 0) / 60
         let rest = total - Double(minutes * 60)
         return forFileName ? String(format: "%02dm%06.3fs", minutes, rest).replacingOccurrences(of: ".", with: "-")
             : String(format: "%d:%06.3f", minutes, rest)
@@ -109,7 +110,11 @@ final class VideoEditorModel: UnsavedEditing {
             fail(Self.changedMessage(url))
             return
         }
-        let time = stage.currentTime
+        // A header can claim 2^63 seconds and the player's clock follows it (audit 2026-12-15-6, A6-1).
+        guard let time = SafeNumber.seconds(stage.currentTime) else {
+            fail("That frame could not be read.")
+            return
+        }
         isWorking = true
         defer { isWorking = false }
         do {
@@ -139,6 +144,7 @@ final class VideoEditorModel: UnsavedEditing {
                 var variant = MediaVariant(id: still.absoluteString, url: still, format: .png, origin: video.best?.origin ?? .video)
                 variant.pixelSize = size
                 // A separate item: the video keeps its own name, saved state and preview.
+                // lint:allow unsafe-int bounded by SafeNumber.seconds above
                 let frame = video.madeCopy(variant, kind: .image, suffix: "frame-\(Int((time * 1000).rounded()))")
                 window.customNames[frame.id] = stem
                 guard let destination = window.saveFolder else {

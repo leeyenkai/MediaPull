@@ -247,7 +247,8 @@ final class DeviceTests: XCTestCase {
         XCTAssertNil(with.items[3].clipOf, "a video alone is no clip")
 
         let photoDone = ImportPlan.make([photo, clip], imported: [photo.importKey], existing: [], includeClips: true)
-        XCTAssertEqual(photoDone.items, [ImportItem(entry: clip, clipOf: nil)], "a clip whose photo came earlier keeps its own name")
+        XCTAssertEqual(photoDone.items, [ImportItem(entry: clip, clipOf: nil, photoKey: photo.importKey)],
+                       "a clip whose photo came earlier goes with that photo while it is in the import folder (D-143, D-144)")
     }
 
     func testImportKeys() {

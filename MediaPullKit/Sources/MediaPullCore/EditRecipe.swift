@@ -128,6 +128,13 @@ public struct EditGeometry: Codable, Sendable, Hashable {
         return min(scaleW, scaleH)
     }
 
+    /// Turns the picture as shown by quarter turns clockwise. It is drawn turned and then mirrored, so once mirrored a turn
+    /// counts the other way (audit 2026-12-14-5, E2).
+    public mutating func turn(by quarters: Int) {
+        let shown = flipped ? -quarters : quarters
+        quarterTurns = ((quarterTurns + shown) % 4 + 4) % 4
+    }
+
     /// Flip as the canvas shows it: the edited picture mirrored, so the crop mirrors with it and a straightened photo
     /// turns the other way (audit 2026-11-21-8, B8-5; round 9, B9-3).
     public mutating func flip() {

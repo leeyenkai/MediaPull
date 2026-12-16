@@ -94,7 +94,7 @@ public struct MetadataValues: Codable, Sendable, Hashable {
             case .rating:
                 if (rating ?? 0) != (wanted.rating ?? 0) { return false }
                 // No stars on either side: a rejected mark (-1) is not the same as none (audit 2026-11-21-5, A5-6).
-                func mark(_ text: String?) -> Int { text.flatMap(Double.init).map { Int($0.rounded()) } ?? 0 }
+                func mark(_ text: String?) -> Int { text.flatMap(Double.init).flatMap { SafeNumber.int($0.rounded()) } ?? 0 }
                 if rating == nil, mark(ratingText) != mark(wanted.ratingText) { return false }
             case .keywords: if (keywords ?? []) != (wanted.keywords ?? []) { return false }
             case .taken:
@@ -208,9 +208,14 @@ public enum MetadataEdit: Sendable, Hashable {
 
     /// The moment a clock text and offset name (the Mac's own zone when there is no offset).
     public static func moment(_ text: String, offset: String?) -> Date? {
+        momentAndOffset(text, offset: offset)?.date
+    }
+
+    /// The moment and the offset it was read with, so the wall clock shown is the text's own, DST changes included.
+    public static func momentAndOffset(_ text: String, offset: String?) -> (date: Date, offset: Int)? {
         guard let floating = clock.date(from: text.trimmingCharacters(in: .whitespaces)) else { return nil }
         let seconds = offset.flatMap(offsetSeconds) ?? TimeZone.current.secondsFromGMT(for: floating)
-        return floating.addingTimeInterval(TimeInterval(-seconds))
+        return (floating.addingTimeInterval(TimeInterval(-seconds)), seconds)
     }
 
     /// `+08:00`, `+0800`, `+08` and `Z` as `+08:00`; anything else is nil.
@@ -289,8 +294,8 @@ public enum XMPText {
     /// 35.5 as a latitude: `35,30.000000N`.
     public static func coordinate(_ value: Double, latitude: Bool) -> String {
         let reference = latitude ? (value < 0 ? "S" : "N") : (value < 0 ? "W" : "E")
-        let degrees = abs(value)
-        let whole = Int(degrees.rounded(.down))
+        let degrees = min(abs(value), 360)
+        let whole = SafeNumber.int(degrees.rounded(.down)) ?? 0
         return String(format: "%d,%.6f%@", whole, (degrees - Double(whole)) * 60, reference)
     }
 

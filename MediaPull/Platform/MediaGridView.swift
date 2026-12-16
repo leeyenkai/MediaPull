@@ -454,6 +454,7 @@ final class MediaGridItem: NSCollectionViewItem {
         }
         let scale = view.window?.backingScaleFactor ?? 2
         // Thumbnails are decoded in 128 px steps so zooming does not re-decode on every slider tick.
+        // lint:allow unsafe-int a cell's size in points
         let maxPixel = min(768, Int((cellSize * scale / 128).rounded(.up)) * 128)
         let key = "\(id)#\(maxPixel)#\(info?.stamp ?? "")"
         guard loadedFor != key else { return }

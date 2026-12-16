@@ -107,6 +107,19 @@ public enum Timeline {
         return days <= 62 ? .day : days <= 6 * 366 ? .month : .year
     }
 
+    /// The buckets a drag across a strip of `width` points covers, from `start` to `end` (either order, inside or outside the
+    /// strip); nil for an empty strip. Never an empty or reversed range, however many buckets share a point (audit
+    /// 2026-12-14-2, C-1).
+    public static func buckets(between start: Double, and end: Double, width: Double, count: Int) -> ClosedRange<Int>? {
+        guard count > 0, width > 0, start.isFinite, end.isFinite else { return nil }
+        func index(_ x: Double) -> Int {
+            let clamped = min(max(x, 0), width)
+            return min(Int(clamped / width * Double(count)), count - 1)
+        }
+        let (a, b) = (index(start), index(end))
+        return min(a, b) ... max(a, b)
+    }
+
     /// One bucket per day, month or year from the first file's to the last's, empty ones included, so gaps show.
     public static func buckets(_ dated: [(id: String, date: Date)], scale: Scale, calendar: Calendar = .current) -> [Bucket] {
         guard let first = dated.map(\.date).min(), let last = dated.map(\.date).max(),
@@ -119,7 +132,9 @@ public enum Timeline {
         }
         var out: [Bucket] = []
         while start <= last, out.count < 5000 {
-            guard let end = calendar.date(byAdding: scale.component, value: 1, to: start) else { break }
+            // The bucket's own end, so a day that starts at 01:00 (summer time starting at midnight) does not shift every
+            // later bucket off its day (audit 2026-12-15-8, E8-2).
+            guard let end = calendar.dateInterval(of: scale.component, for: start)?.end, end > start else { break }
             out.append(Bucket(start: start, end: end, ids: byStart[start] ?? []))
             start = end
         }

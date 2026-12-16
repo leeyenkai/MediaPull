@@ -532,8 +532,10 @@ final class AppModel {
             preferences.recentSaveFolders = Array(([folder.path] + preferences.recentSaveFolders.filter { $0 != folder.path }).prefix(10))
         }
         // Items this window already saved where this save would find them are not downloaded again only to find they are
-        // copies (audit 4, S4-m2). Where that is depends on where each item goes (its account's folder, a site folder), so
-        // it is decided per item with the pipeline's own rule once the job knows (audit 5, B5-m2, A5-m5).
+        // copies (audit 4, S4-m2), while the file saved is still that file, unchanged: a name since taken by another file,
+        // or a file changed since, is downloaded again, as is an item whose best version changed (D-138 (1), D-139 (3)).
+        // Where that is depends on where each item goes (its account's folder, a site folder), so it is decided per item
+        // with the pipeline's own rule once the job knows (audit 5, B5-m2, A5-m5).
         var savedEarlier: [String: URL] = [:]
         // An edited or trimmed copy keeps its item's id but is a new file on this Mac: always saved (audit 6, A6-M3).
         for item in items where !(item.best?.url.isFileURL ?? false) {
@@ -544,6 +546,9 @@ final class AppModel {
         }
         window?.markQueued(items.map(\.id).filter { savedEarlier[$0] == nil })
         let alreadySaved = savedEarlier
+        let stampsThen = window?.savedStamps ?? [:]
+        let versionsThen = window?.savedVersions ?? [:]
+        let bestNow = Dictionary(items.map { ($0.id, $0.bestID ?? "") }, uniquingKeysWith: { a, _ in a })
         // Retry saves where the folder is then, and takes the failures over from this job (audit 7, A7-m3, A7-m5).
         let followed = FollowedFolder(folder)
         job.retry = { [weak self, weak window, weak job] in
@@ -573,7 +578,9 @@ final class AppModel {
             guard let self else { return }
             job.state = .running
             let present = await Task.detached(priority: .userInitiated) {
-                alreadySaved.filter { FileManager.default.fileExists(atPath: $0.value.path) }
+                alreadySaved.filter { id, url in
+                    versionsThen[id] != nil && versionsThen[id] == bestNow[id] && stampsThen[id].map { FileStamp(of: url) == $0 } ?? false
+                }
             }.value
             let toSave = items
             let inline = await window?.blobData(for: toSave) ?? [:]
@@ -745,6 +752,13 @@ final class AppModel {
                 }
                 }
                 outcomes.merge(done) { first, _ in first }
+                let stamps = await Task.detached(priority: .utility) {
+                    done.compactMapValues { outcome in outcome.url.flatMap { FileStamp(of: $0) } }
+                }.value
+                window?.savedStamps.merge(stamps) { _, new in new }
+                for item in batch.items where stamps[item.id] != nil {
+                    window?.savedVersions[item.id] = item.bestID
+                }
                 if let accountFolder = batch.folder, let account = batch.account {
                     let keys = Set(batch.items.filter { done[$0.id]?.url != nil }.compactMap { $0.source.engine?.key })
                     if !keys.isEmpty {

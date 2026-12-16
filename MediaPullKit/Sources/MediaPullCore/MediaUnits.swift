@@ -54,7 +54,9 @@ public enum MediaUnits {
         }
         var out: [Unit] = []
         for group in byStem.values where group.count > 1 {
-            let sorted = group.sorted()
+            // By name ignoring case, then as written: a rename that changes only a stem's case never moves the lead to
+            // another file (a swap's temporary names, round 16, A16-1).
+            let sorted = group.sorted { ($0.lowercased(), $0) < ($1.lowercased(), $1) }
             let raws = sorted.filter { MediaFormat.rawExtensions.contains(ext($0)) }
             let photos = sorted.filter { photoExtensions.contains(ext($0)) }
             let clips = sorted.filter { clipExtensions.contains(ext($0)) }
@@ -79,28 +81,50 @@ public enum MediaUnits {
     public static func companions(ofLead lead: String, in names: [String]) -> [String] {
         let present = Set(names)
         let all = units(in: names)
+        let byLowercase = Dictionary(grouping: names) { $0.lowercased() }
+        // A file's metadata file, whatever the case of its name: the Finder renames `beach.jpg` to `Beach.jpg` and leaves
+        // `beach.jpg.json` as it was, and the rest of MediaPull finds it (case-insensitive volumes, C5-m7). Never the metadata
+        // file of another file whose name differs only in case (a case-sensitive volume) (audit 2026-12-14-2, FO-M1).
+        func metadata(of name: String) -> String? {
+            if present.contains(name + ".json") { return name + ".json" }
+            return byLowercase[(name + ".json").lowercased()]?.sorted().first { !present.contains(String($0.dropLast(5))) }
+        }
         // A member handled on its own takes only its metadata file: the shot's edit files stay with its lead.
-        if all.contains(where: { $0.members.contains(lead) }) { return present.contains(lead + ".json") ? [lead + ".json"] : [] }
+        if all.contains(where: { $0.members.contains(lead) }) { return metadata(of: lead).map { [$0] } ?? [] }
         let unit = all.first { $0.lead == lead }
         let members = unit?.members ?? []
         let leadStem = stem(lead)
         var out: [String] = []
         for name in [lead] + members {
             if name != lead { out.append(name) }
-            if present.contains(name + ".json") { out.append(name + ".json") }
+            if let json = metadata(of: name) { out.append(json) }
         }
         // Edit files of the same shot, whatever the case of their names, only while no other shot of the stem stays: an
-        // edit file two shots could own stays where it is (R-4502, audit 2026-11-21-14, A14-2).
+        // edit file two shots could own stays where it is (R-4502, audit 2026-11-21-14, A14-2). A RAW's own `.xmp` is its
+        // developer's, so where one shot holds the only RAW of the stem, its edit files go with it, whichever moves
+        // first (F17-1): a same-name export beside it never takes them.
         let own = Set([lead] + members)
-        let otherShot = names.contains { name in
+        let others = names.filter { name in
             !own.contains(name) && stem(name) == leadStem && takesPartInUnits(name) && !sideExtensions.contains(ext(name))
         }
-        if !otherShot {
+        if ownsEditFiles(own, besides: others) {
             for name in names.sorted() where sideExtensions.contains(ext(name)) && stem(name) == leadStem && name != lead {
                 out.append(name)
             }
         }
         return out
+    }
+
+    /// Whether a shot (`own`: its lead and members) owns the edit files of its stem beside other shots of that stem:
+    /// with none, or as the stem's only RAW (D-154 (7)). One rule for plans, drops, Undo and Redo (A18-1).
+    public static func ownsEditFiles(_ own: some Sequence<String>, besides others: some Sequence<String>) -> Bool {
+        func isRAW(_ name: String) -> Bool { MediaFormat.rawExtensions.contains(ext(name)) }
+        var none = true
+        for other in others {
+            if isRAW(other) { return false }
+            none = false
+        }
+        return none || own.contains(where: isRAW)
     }
 
     /// The names among `names` that travel with another of them (members, edit files, metadata files of media): what a
@@ -129,6 +153,8 @@ public enum MediaUnits {
     /// A companion's name once its lead is called `newLead`: the lead's stem is swapped, the rest kept
     /// (`IMG_1.JPG` → `IMG_1 2.JPG` when `IMG_1.CR3` became `IMG_1 2.CR3`).
     public static func renamed(_ companion: String, lead: String, newLead: String) -> String {
+        // The lead's own metadata file is named after it whole, so `x.jpg` renamed `x.JPG` takes `x.JPG.json` (FO-M1).
+        if companion.lowercased() == lead.lowercased() + ".json" { return newLead + ".json" }
         let oldStem = (lead as NSString).deletingPathExtension, newStem = (newLead as NSString).deletingPathExtension
         guard companion.lowercased().hasPrefix(oldStem.lowercased()) else { return companion }
         return newStem + companion.dropFirst(oldStem.count)

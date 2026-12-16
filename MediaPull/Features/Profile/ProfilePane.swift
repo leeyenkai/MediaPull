@@ -207,6 +207,7 @@ enum ProfileFormat {
     static func length(_ seconds: Double) -> String {
         // A damaged metadata file can hold anything; Duration traps on values it cannot hold.
         let seconds = seconds.isFinite ? min(max(seconds, 0), 360_000) : 0
+        // lint:allow unsafe-int clamped above
         return Duration.seconds(seconds).formatted(.time(pattern: seconds >= 3600 ? .hourMinuteSecond : .minuteSecond))
     }
 

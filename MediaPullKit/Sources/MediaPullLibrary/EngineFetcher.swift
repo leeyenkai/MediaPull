@@ -87,9 +87,17 @@ public struct BridgeEngineFetcher: EngineFetching {
                 ?? context.sourceURL?.absoluteString
             guard let postURL else { throw EngineFetchError.failed("This item has no post address to fetch it from.") }
             request.url = postURL
-            if let num = context.num { request.filter = "num == \(num)" }
             let domain = PublicSuffix.shared.registrableDomain(URL(string: postURL)?.host ?? "instagram.com")
             isInstagram = context.category == "instagram" || domain == "instagram.com"
+            // D-135: an Instagram file is picked by its media id. Its number shifts when a story expires, a carousel
+            // item is removed, or a highlight is listed with its cover first, so the number could name another file.
+            if isInstagram, let id = Self.instagramMediaID(context.key) {
+                request.filter = "str(media_id) == '\(id)'"
+                // A highlight's cover is listed only when highlights are asked for (D-112).
+                if id.hasSuffix("_cover") { request.include = ["highlights"] }
+            } else if let num = context.num {
+                request.filter = "num == \(num)"
+            }
             originalCookies = await cookies(domain)
             try CookieFile.write(originalCookies, to: cookieFile)
             request.cookies = cookieFile.path
@@ -170,9 +178,18 @@ public struct BridgeEngineFetcher: EngineFetching {
         }
         await writeBack(cookieFile, original: originalCookies)
         // Without the item's own key, a file is taken only when the address held nothing else: never another post's file.
-        if file == nil, others.count == 1 { file = others[0] }
+        // An Instagram file always comes with its own key, so another key is always another file (D-135).
+        if file == nil, !isInstagram, others.count == 1 { file = others[0] }
         if let file, FileManager.default.fileExists(atPath: file.path) { return file }
         throw failure.map { EngineFetchError.failed($0) } ?? EngineFetchError.nothingDownloaded
+    }
+
+    /// The media id in an Instagram item's key (`ig:<media id>`, `igh:<highlight id>:<media id>`), when it is safe to put in
+    /// a filter.
+    static func instagramMediaID(_ key: String?) -> String? {
+        guard let key, let id = InstagramIdentity.mediaID(ofKey: key) else { return nil }
+        guard !id.isEmpty, id.count <= 80, id.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_") }) else { return nil }
+        return String(id)
     }
 
     private func writeBack(_ cookieFile: URL, original: [CookieRecord]) async {

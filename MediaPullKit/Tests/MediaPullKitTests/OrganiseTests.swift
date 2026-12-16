@@ -1,5 +1,6 @@
 import Foundation
 @testable import MediaPullCore
+@testable import MediaPullMedia
 @testable import MediaPullLibrary
 import XCTest
 
@@ -476,6 +477,25 @@ extension FolderOperationTests {
             XCTAssertEqual(SortRules.byDate(item, timeZone: timeZone), [month], zone)
             XCTAssertEqual(SortRules.eventFolders([item], gap: 3600, timeZone: timeZone)[item.path], [["2026", day]], zone)
         }
+    }
+
+    /// D-140: a photo's own clock names its folders wherever the Mac is: taken in Tokyo at 07:30 on 1 April (+09:00), it
+    /// goes to April even on a Mac in New York, where that moment was still 31 March.
+    func testDateFoldersFollowThePhotosOwnClock() throws {
+        let tokyo = Date(timeIntervalSince1970: 1_774_998_000 + 9.5 * 3600 - 9 * 3600) // 2026-04-01 07:30 +09:00
+        var facts = MediaFacts()
+        facts.captureDate = tokyo
+        facts.captureOffset = 9 * 3600
+        let item = entry("a.jpg", date: tokyo, record: AnalysisRecord(sha256: "a", facts: facts))
+        for zone in ["America/New_York", "Europe/London", "Asia/Tokyo", "Pacific/Honolulu"] {
+            let timeZone = try XCTUnwrap(TimeZone(identifier: zone))
+            XCTAssertEqual(SortRules.byDate(item, timeZone: timeZone), [["2026", "2026-04"]], zone)
+            XCTAssertEqual(SortRules.eventFolders([item], gap: 3600, timeZone: timeZone)[item.path], [["2026", "2026-04-01"]], zone)
+        }
+        XCTAssertEqual(MediaFactsReader.trailingOffset("2024-05-01T07:30:00+0900"), 9 * 3600)
+        XCTAssertEqual(MediaFactsReader.trailingOffset("2024-05-01T07:30:00-05:30"), -(5 * 3600 + 1800))
+        XCTAssertEqual(MediaFactsReader.trailingOffset("2024-05-01T07:30:00Z"), 0)
+        XCTAssertNil(MediaFactsReader.trailingOffset("2024-05-01 07:30:00"))
     }
 
     /// R-3808: one pattern for several files; extensions kept, metadata files follow, and Undo puts every name back.

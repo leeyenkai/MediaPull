@@ -285,6 +285,45 @@ def harden_gallery_dl_paths():
     build_directory._mediapull = True
     gdl_path.PathFormat.build_directory = build_directory
 
+    # D-152 (1): every file of a site other than Instagram (whose staging name is unique, D-136) is staged under a name of
+    # its own: with the engine's own name, two pictures of one album both called `image.png` met at one path, the second
+    # was skipped as "already there" and never fetched. The number is taken once per file (set_filename), since
+    # build_filename runs again for the same file (a fixed extension, a post-processor). Names come from the file's
+    # metadata, never from this name; the file event names a file without one as the engine did (_emit_file, I17-1).
+    original_set_filename = gdl_path.PathFormat.set_filename
+    original_build_filename = gdl_path.PathFormat.build_filename
+
+    def set_filename(self, kwdict):
+        original_set_filename(self, kwdict)
+        STAGING["sequence"] = STAGING.get("sequence", 0) + 1
+        self._mediapull_sequence = STAGING["sequence"]
+
+    def build_filename(self, kwdict):
+        name = original_build_filename(self, kwdict)
+        sequence = getattr(self, "_mediapull_sequence", None)
+        if STATE.get("instagram") or sequence is None:
+            return name
+        return "%06d_%s" % (sequence, name)
+
+    gdl_path.PathFormat.set_filename = set_filename
+    gdl_path.PathFormat.build_filename = build_filename
+
+
+def name_unstaged(meta, path, pathfmt):
+    """The staging number (D-152 (1)) is never part of a name: an item whose metadata gives no file name is named as the
+    engine named it, without the number (I17-1)."""
+    if "filename" in meta:
+        return
+    name = os.path.basename(path)
+    sequence = getattr(pathfmt, "_mediapull_sequence", None)
+    prefix = None if sequence is None else "%06d_" % sequence
+    if prefix and name.startswith(prefix):
+        name = name[len(prefix):]
+    stem, ext = os.path.splitext(name)
+    meta["filename"] = stem
+    if ext and "extension" not in meta:
+        meta["extension"] = ext[1:]
+
 
 def site_request_intervals():
     """{category: (min, max)}: every extractor's own default interval between requests (the slowest per category)."""
@@ -341,6 +380,9 @@ def configure_gallery_dl(request, staging):
             "order-files": "asc",
             # D-112: each highlight's cover comes first in its folder.
             "covers": "highlights" in (request.get("include") or []),
+            # D-136: staged under the post's id too, so a story and each highlight made from it are separate files; with
+            # the engine's own name (the media id alone) a later copy found the earlier one's file and was never fetched.
+            "filename": INSTAGRAM_STAGING_NAME,
         },
     }
     # R-1203: never faster than a site's own interval between requests. A global sleep-request replaces gallery-dl's
@@ -516,6 +558,26 @@ def patch_instagram():
 
     instagram.InstagramAPI.user = user
 
+    # A Reel's sound is listed as a second file even when sound is not downloaded (the "audio" option is off): the Reel
+    # then counted two files and was typed a post, so it went into posts/ and looked like a carousel (audit 2026-12-14-4,
+    # D-138). Without the option, the sound entries leave the list, and a single video is a Reel again.
+    original_parse = instagram.InstagramExtractor._parse_post
+
+    def parse_post(self, post):
+        data = original_parse(self, post)
+        if self.config("audio", False):
+            return data
+        files = data.get("_files")
+        if isinstance(files, list) and any(f.get("audio_url") and not f.get("video_url") for f in files):
+            media = [f for f in files if not (f.get("audio_url") and not f.get("video_url"))]
+            files[:] = media
+            if data.get("type") == "post" and len(media) == 1 and media[0].get("video_url") and post.get("code"):
+                data["type"] = "reel"
+                data["post_url"] = f"{self.root}/reel/{post['code']}/"
+        return data
+
+    instagram.InstagramExtractor._parse_post = parse_post
+
 
 def classify_instagram_error(exc):
     if STATE["checkpoint"] is not None:
@@ -636,9 +698,23 @@ def item_meta(url, kwdict):
     return meta
 
 
+HIGHLIGHT_SUBCATEGORIES = {"highlights", "highlight", "highlights-covers"}
+INSTAGRAM_STAGING_NAME = "{post_id:?/_/}{sidecar_media_id:?/_/}{media_id}.{extension}"
+
+
+def is_highlight_item(kwdict):
+    """An item of an Instagram highlight (not its cover): the same media as the story it was made from."""
+    if kwdict.get("category") != "instagram" or str(kwdict.get("media_id") or "").endswith("_cover"):
+        return False
+    return kwdict.get("subcategory") in HIGHLIGHT_SUBCATEGORIES or kwdict.get("type") == "highlight"
+
+
 def item_key(kwdict, url):
     category = kwdict.get("category") or "item"
     if category == "instagram" and kwdict.get("media_id"):
+        # D-135: a highlight's item is its own item, so the story it came from never keeps it out of its folder.
+        if is_highlight_item(kwdict) and kwdict.get("post_id"):
+            return f"igh:{kwdict['post_id']}:{kwdict['media_id']}"
         return f"ig:{kwdict['media_id']}"
     for field in ("media_id", "id", "post_id"):
         value = kwdict.get(field)
@@ -650,9 +726,9 @@ def item_key(kwdict, url):
     return f"{category}:url:{hashlib.sha256(str(url).encode()).hexdigest()[:20]}"
 
 
-# Instagram parts whose files keep their place in a post: a carousel's items can be removed but never reordered or added
-# to, so a post's id with an item's number names that file. Stories and highlights shift as a tray changes, so they are
-# known only by their media id.
+# Instagram parts whose files have a place in a post: a post's id with an item's number names a file whose metadata gave no
+# media id (D-79). Items move when one is removed or the post is reordered, so a file with a media id is never known by its
+# place (audit 2026-12-15-8, I8-1). Stories and highlights shift as a tray changes, so they are known only by their media id.
 POSITIONAL_SUBCATEGORIES = {"posts", "post", "reels", "reel", "tagged", "reposts", "user"}
 
 
@@ -711,7 +787,10 @@ class KnownTracker:
 
     date_from = None
     date_to = None
-    chronological = {"posts", "reels", "post", "user", "tagged"}
+    # Listings in date order, so the first old post ends them (D-38): Instagram's own posts and Reels only. Other sites list
+    # quoted and reposted posts by their own older dates among newer ones, and the tagged tab's order is not the posts'
+    # dates; there the window skips items and the listing goes on (audit 2026-12-14-3, R3-M1, D-137).
+    chronological = {"posts", "reels", "post", "user"}
 
     def __init__(self, known, limit, own=frozenset()):
         self.known = known
@@ -739,6 +818,10 @@ class KnownTracker:
         # A file is known by its media id, or (Instagram posts) by its post and number, the form a folder's metadata
         # files give when MediaPull did not record the media id (D-79).
         alternative = positional_key(kwdict)
+        if alternative is None and key.startswith("igh:"):
+            # A media id the folder remembers but no longer holds, in any of its forms: deleted on purpose, so none of its
+            # highlight items comes back (D-141, D-142).
+            alternative = "igh:*:" + key.rsplit(":", 1)[1]
         held = key in self.known or (alternative is not None and alternative in self.known)
         mine = not held and (key in self.own or (alternative is not None and alternative in self.own))
         is_known = held or mine
@@ -764,7 +847,7 @@ class KnownTracker:
         if self.date_to and date > self.date_to:
             return True
         if self.date_from and date < self.date_from:
-            if not kwdict.get("pinned") and subcategory in self.chronological:
+            if not kwdict.get("pinned") and kwdict.get("category") == "instagram" and subcategory in self.chronological:
                 raise exception.StopExtraction()
             return True
         return False
@@ -951,8 +1034,10 @@ def make_jobs(request):
                 size = os.path.getsize(path)
             except OSError:
                 size = None
+            meta = item_meta(url, kwdict)
+            name_unstaged(meta, path, getattr(self, "pathfmt", None))
             EMITTER.emit("file", key=item_key(kwdict, url), path=path, bytes=size,
-                         meta=item_meta(url, kwdict), subcategory=kwdict.get("subcategory"))
+                         meta=meta, subcategory=kwdict.get("subcategory"))
 
         def handle_finalize(self):
             cursor = getattr(self.extractor, "_cursor", None)

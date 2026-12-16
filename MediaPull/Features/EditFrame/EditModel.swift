@@ -732,7 +732,7 @@ final class EditModel: MediaGridOwner {
     func turn(by quarters: Int) {
         guard let session else { return }
         change { recipe in
-            recipe.geometry.quarterTurns = ((recipe.geometry.quarterTurns + quarters) % 4 + 4) % 4
+            recipe.geometry.turn(by: quarters)
             let turned = session.turnedRatio(recipe.geometry)
             recipe.geometry.crop = recipe.geometry.aspect.ratio(original: turned).flatMap { wanted in
                 recipe.geometry.aspect == .original ? nil : UnitRect.centred(ratio: wanted, in: CGSize(width: turned, height: 1))
@@ -754,7 +754,7 @@ final class EditModel: MediaGridOwner {
         let progress: @Sendable (Double) -> Void = { fraction in
             Task { @MainActor in
                 job.fraction = fraction
-                job.summaryOverride = "\(Int((fraction * 100).rounded()))%"
+                job.summaryOverride = "\(SafeNumber.int((fraction * 100).rounded(), in: 0 ... 100) ?? 0)%"
             }
         }
         job.task = Task { [weak self] in

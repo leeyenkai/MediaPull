@@ -135,8 +135,9 @@ public enum MetadataWriter {
     }
 
     static func rating(in metadata: CGImageMetadata) -> Int? {
-        guard let text = string(in: metadata, path: "xmp:Rating"), let value = Double(text) else { return nil }
-        let stars = Int(value.rounded())
+        // A file's text can say "nan" or "1e300" (D-136).
+        guard let text = string(in: metadata, path: "xmp:Rating"), let stars = Double(text).flatMap({ SafeNumber.int($0.rounded()) })
+        else { return nil }
         return stars > 0 ? min(stars, 5) : nil
     }
 

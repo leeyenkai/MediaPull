@@ -190,7 +190,9 @@ public struct FFmpeg: Sendable {
         // packets' own times are read instead (audit C2-1).
         let measured = await measuredLength(url)
         let bits = (stream?["bits_per_raw_sample"] as? String).flatMap(Int.init) ?? (stream?["bits_per_sample"] as? Int)
-        return AudioSourceFormat(duration: measured ?? guessed ?? 0, sampleRate: (stream?["sample_rate"] as? String).flatMap(Int.init),
+        // A header can claim any length (D-137, audit 2026-12-14-4).
+        let length = SafeNumber.seconds(measured ?? guessed ?? 0) ?? 0
+        return AudioSourceFormat(duration: length, sampleRate: (stream?["sample_rate"] as? String).flatMap(Int.init),
                                  bits: bits, codec: stream?["codec_name"] as? String, artworkCodecs: covers)
     }
 
@@ -220,14 +222,15 @@ public struct FFmpeg: Sendable {
     /// Builds a GIF from a concat list of PNG frames with an optimized palette (SPEC R-1603).
     /// `plays` is how many times the animation plays (0: forever), kept from the source (R-1603). ffmpeg's `-loop` counts
     /// repeats after the first play, with -1 for none.
-    public func gif(fromConcatList list: URL, output: URL, plays: Int = 0) async throws {
+    /// `finalDelay`: the last frame's delay, in hundredths of a second (the concat list cannot give it).
+    public func gif(fromConcatList list: URL, output: URL, plays: Int = 0, finalDelay: Int? = nil) async throws {
         let loop = plays == 0 ? 0 : plays == 1 ? -1 : plays - 1
         _ = try await Self.run(ffmpeg, [
             "-hide_banner", "-nostdin", "-y", "-f", "concat", "-safe", "0", "-i", list.path,
             "-filter_complex",
             "split[a][b];[a]palettegen=stats_mode=diff:max_colors=256[p];[b][p]paletteuse=dither=sierra2_4a:diff_mode=rectangle",
-            "-loop", String(loop), output.path,
-        ])
+            "-loop", String(loop),
+        ] + (finalDelay.map { ["-final_delay", String($0)] } ?? []) + [output.path])
     }
 
     /// Builds an MP4 (H.264, high quality) from a concat list of PNG frames.

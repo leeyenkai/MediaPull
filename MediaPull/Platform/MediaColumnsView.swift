@@ -201,6 +201,9 @@ struct MediaColumns: NSViewRepresentable {
                 }
                 guard !Task.isCancelled, let browser else { return }
                 revealing = true
+                // The columns are read again first: a refresh stopped part way can leave one showing fewer rows than the
+                // folder now holds, and choosing a row past its end raises (audit 2026-12-14-4).
+                if !indexes.isEmpty { browser.loadColumnZero() }
                 browser.selectionIndexPath = indexes.isEmpty ? nil : IndexPath(indexes: indexes)
                 if indexes.isEmpty { browser.reloadColumn(0) }
                 revealing = false
@@ -256,7 +259,9 @@ struct MediaColumns: NSViewRepresentable {
 
         func browser(_: NSBrowser, child index: Int, ofItem item: Any?) -> Any {
             let node = (item as? Node) ?? root
-            return node.children?[index] ?? root
+            // The browser can ask with the row count it had before a folder changed under it (audit 2026-12-14-4).
+            guard let children = node.children, children.indices.contains(index) else { return root }
+            return children[index]
         }
 
         func browser(_: NSBrowser, isLeafItem item: Any?) -> Bool { !((item as? Node)?.isFolder ?? true) }

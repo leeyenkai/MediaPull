@@ -137,23 +137,29 @@ public struct MediaConverter: Sendable {
                 let folder = workDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                 defer { try? FileManager.default.removeItem(at: folder) }
-                // One frame decoded and written at a time: a long animation never sits in memory whole.
+                // One frame decoded and written at a time: a long animation never sits in memory whole. Each frame is read
+                // at 100 frames a second, the precision of a GIF's delays: at the image reader's own 25, every delay
+                // snapped to 40 ms and frames shorter than that were dropped (audit 2026-12-14-3, R-1603). A GIF's last
+                // frame keeps its delay through the GIF writer's final delay; an MP4's is listed twice instead.
                 var list = "ffconcat version 1.0\n"
                 var index = 0
+                var lastDelay = 0.1
                 let written = try ImageConversion.forEachFrame(of: file) { image, delay in
                     let name = String(format: "f%05d.png", index)
                     index += 1
                     try ImageConversion.writePNG(image, to: folder.appendingPathComponent(name))
-                    list += "file '\(name)'\nduration \(String(format: "%.3f", max(delay, 0.02)))\n"
+                    lastDelay = max(delay, 0.02)
+                    list += "file '\(name)'\noption framerate 100\nduration \(String(format: "%.3f", lastDelay))\n"
                 }
-                list += "file '\(String(format: "f%05d.png", written.count - 1))'\n"
+                if policy == .mp4 { list += "file '\(String(format: "f%05d.png", written.count - 1))'\noption framerate 100\n" }
                 let listURL = folder.appendingPathComponent("frames.txt")
                 try list.write(to: listURL, atomically: true, encoding: .utf8)
                 let ext = policy == .gif ? "gif" : "mp4"
                 let output = workDirectory.appendingPathComponent(UUID().uuidString + "." + ext)
                 do {
                     if policy == .gif {
-                        try await ffmpeg.gif(fromConcatList: listURL, output: output, plays: plays)
+                        try await ffmpeg.gif(fromConcatList: listURL, output: output, plays: plays,
+                                             finalDelay: SafeNumber.int((lastDelay * 100).rounded(), in: 2 ... 65535) ?? 10)
                     } else {
                         try await ffmpeg.mp4(fromConcatList: listURL, output: output)
                     }

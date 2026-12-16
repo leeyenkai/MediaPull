@@ -9,6 +9,7 @@ import MediaPullCore
 public enum LayerRenderer {
     /// A transparent bitmap of `size` with the visible layers drawn in order.
     public static func image(_ layers: [Layer], canvas size: CGSize) -> CGImage? {
+        // lint:allow unsafe-int the canvas size MediaPull chose
         let width = Int(size.width.rounded()), height = Int(size.height.rounded())
         guard width > 0, height > 0, width <= 30000, height <= 30000,
               let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
@@ -165,6 +166,7 @@ public enum LayerRenderer {
         guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
               let picture = CGImageSourceCreateThumbnailAtIndex(source, CGImageSourceGetPrimaryImageIndex(source), [
                   kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
+                  // lint:allow unsafe-int a layer's box on the canvas
                   kCGImageSourceThumbnailMaxPixelSize: Int(max(rect.width, rect.height).rounded(.up)),
               ] as CFDictionary)
         else { return }

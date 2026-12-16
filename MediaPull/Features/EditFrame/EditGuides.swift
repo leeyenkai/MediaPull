@@ -116,6 +116,7 @@ struct CanvasRuler: View {
             while index * minor <= high + 1e-6 {
                 let value = index * minor
                 let position = start + CGFloat(value * scale)
+                // lint:allow unsafe-int a ruler tick on the canvas
                 let part = Int(index.rounded()) % step.divisions
                 let tick: CGFloat = part == 0 ? across - 2 : (step.divisions % 2 == 0 && part == step.divisions / 2 ? 6 : 3)
                 if horizontal {
@@ -127,6 +128,7 @@ struct CanvasRuler: View {
                 }
                 // A label with no room before the ruler's end is left out rather than cut.
                 if part == 0, position + 26 <= along {
+                    // lint:allow unsafe-int a ruler label on the canvas
                     let label = Text(verbatim: "\(Int(value.rounded()))").font(.system(size: 9).monospacedDigit())
                         .foregroundStyle(.secondary)
                     if horizontal {

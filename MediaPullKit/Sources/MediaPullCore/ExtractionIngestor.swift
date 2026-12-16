@@ -65,7 +65,35 @@ public struct EngineItemInput: Sendable {
     }
 }
 
-/// What a probe learned about one variant.
+public extension MediaItem {
+    /// What a probe learnt about one version (a temporary answer teaches nothing, D-139), with the best chosen again. The
+    /// grid and a save apply it alike (D-146).
+    mutating func apply(_ probe: ProbeResult, to variantID: String) {
+        guard !probe.temporary, let index = variants.firstIndex(where: { $0.id == variantID }) else { return }
+        var variant = variants[index]
+        if let status = probe.failedStatus {
+            variant.check = .failed(status)
+        } else if probe.isMarkup {
+            variant.check = .failed(0)
+        } else {
+            if let format = probe.format { variant.format = format }
+            if let size = probe.pixelSize { variant.pixelSize = size }
+            if let bytes = probe.byteCount { variant.byteCount = bytes }
+            if let duration = probe.duration { variant.duration = duration }
+            variant.check = .verified
+            if variant.isDerived, let size = variant.pixelSize {
+                let foundBest = variants.filter { !$0.isDerived }.compactMap(\.pixelSize).max { $0.pixels < $1.pixels }
+                if let foundBest, size.pixels < foundBest.pixels { variant.check = .failed(1) }
+            }
+        }
+        variants[index] = variant
+        if let format = variant.format, variant.check == .verified, index == variants.firstIndex(where: { $0.id == bestID }) {
+            if format == .gif, kind == .image { kind = .animatedImage }
+        }
+        bestID = VariantRanker.best(variants)
+    }
+}
+
 public struct ProbeResult: Sendable, Equatable {
     public var format: MediaFormat?
     public var pixelSize: PixelSize?
@@ -73,6 +101,8 @@ public struct ProbeResult: Sendable, Equatable {
     public var duration: Double?
     public var isMarkup: Bool
     public var failedStatus: Int?
+    /// The site refused for a while only (408, 429, a server error): nothing was learnt, and nothing changes (D-139).
+    public var temporary = false
 
     public init(format: MediaFormat? = nil, pixelSize: PixelSize? = nil, byteCount: Int64? = nil, duration: Double? = nil,
                 isMarkup: Bool = false, failedStatus: Int? = nil)
@@ -126,6 +156,8 @@ public actor ExtractionIngestor {
     private var items: [String: MediaItem] = [:]
     private var variantOwner: [String: String] = [:]
     private var groupOwner: [String: String] = [:]
+    /// Items that own an element's group: only these are another element's picture to an address they share (B7-1).
+    private var groupedItems: Set<String> = []
     private var assetOwner: [String: String] = [:]
     private var nextIndex = 0
     private var generation = 0
@@ -164,6 +196,7 @@ public actor ExtractionIngestor {
         documentSet.removeAll()
         variantOwner.removeAll()
         groupOwner.removeAll()
+        groupedItems.removeAll()
         assetOwner.removeAll()
         inlineBytes = 0
         changed()
@@ -175,6 +208,7 @@ public actor ExtractionIngestor {
         }
         variantOwner = variantOwner.filter { !ids.contains($0.value) }
         groupOwner = groupOwner.filter { !ids.contains($0.value) }
+        groupedItems.subtract(ids)
         assetOwner = assetOwner.filter { !ids.contains($0.value) }
         changed()
     }
@@ -278,15 +312,31 @@ public actor ExtractionIngestor {
         let groupKey = (candidate.g ?? 0) > 0 ? "\(frameKey)#\(candidate.g ?? 0)" : nil
         let assetKey = CDNRules.assetKey(for: url)
         var owners: [String] = []
-        if let owner = variantOwner[variant.id] { owners.append(owner) }
+        let sharedOwner = variantOwner[variant.id]
+        var groupItem: String?
         if let groupKey, let owner = groupOwner[groupKey], let item = items[owner], Self.compatible(item.kind, kind) {
-            owners.append(owner)
+            groupItem = owner
         }
+        // D-135: an address another element's item already has (a shared lazy-load placeholder, a loading spinner) never
+        // joins two elements' pictures: it stays with that item, and the element's own addresses keep their own item.
+        // An item of no element (a meta tag, a text link, a network entry) is not another element's: it joins (B7-1).
+        let foreign = sharedOwner.map(groupedItems.contains) ?? false
+        if let groupItem, let sharedOwner, sharedOwner != groupItem, foreign {
+            guard var shared = items[sharedOwner] else { return false }
+            add(variant, to: &shared)
+            shared.bestID = VariantRanker.best(shared.variants)
+            items[sharedOwner] = shared
+            return true
+        }
+        if let sharedOwner { owners.append(sharedOwner) }
+        if let groupItem { owners.append(groupItem) }
         if let assetKey, let owner = assetOwner[assetKey], let item = items[owner], Self.compatible(item.kind, kind) {
             owners.append(owner)
         }
         owners = Array(Set(owners)).sorted { (items[$0]?.discoveryIndex ?? 0) < (items[$1]?.discoveryIndex ?? 0) }
 
+        // Reached only through an address shared with another element: the element's group is not this item's.
+        let claimsGroup = !(groupItem == nil && foreign && owners.count == 1)
         let itemID: String
         if let first = owners.first, var item = items[first] {
             itemID = first
@@ -296,6 +346,8 @@ public actor ExtractionIngestor {
             add(variant, to: &item)
             item.flags.formUnion(flags.subtracting([.icon]))
             if flags.contains(.icon), item.variants.count == 1 { item.flags.insert(.icon) }
+            // A picture behind an icon-like placeholder (spacer.gif, /1x1) is not an icon once its own address arrives.
+            if !flags.contains(.icon), claimsGroup { item.flags.remove(.icon) }
             if item.alt == nil, let alt = candidate.alt?.nonEmpty { item.alt = alt }
             items[itemID] = item
         } else {
@@ -323,7 +375,10 @@ public actor ExtractionIngestor {
                 variantOwner[existing.id] = itemID
             }
         }
-        if let groupKey { groupOwner[groupKey] = itemID }
+        if let groupKey, claimsGroup {
+            groupOwner[groupKey] = itemID
+            groupedItems.insert(itemID)
+        }
         if let assetKey { assetOwner[assetKey] = itemID }
         return true
     }
@@ -340,6 +395,9 @@ public actor ExtractionIngestor {
                 existing.origin = variant.origin
                 existing.check = .verified
             }
+            // A fetch alone does not make a picture shown: a meta tag's picture fetched gives way as one never fetched
+            // would, whichever was seen first (audit 2026-12-16-12, B12-2).
+            existing.seenAs.formUnion(variant.seenAs)
             item.variants[index] = existing
         } else {
             item.variants.append(variant)
@@ -373,6 +431,7 @@ public actor ExtractionIngestor {
         for (key, value) in groupOwner where value == otherID {
             groupOwner[key] = item.id
         }
+        if groupedItems.remove(otherID) != nil { groupedItems.insert(item.id) }
         for (key, value) in assetOwner where value == otherID {
             assetOwner[key] = item.id
         }
@@ -505,28 +564,8 @@ public actor ExtractionIngestor {
     // MARK: Updates
 
     public func apply(probe: ProbeResult, itemID: String, variantID: String) {
-        guard var item = items[itemID], let index = item.variants.firstIndex(where: { $0.id == variantID }) else { return }
-        var variant = item.variants[index]
-        if let status = probe.failedStatus {
-            variant.check = .failed(status)
-        } else if probe.isMarkup {
-            variant.check = .failed(0)
-        } else {
-            if let format = probe.format { variant.format = format }
-            if let size = probe.pixelSize { variant.pixelSize = size }
-            if let bytes = probe.byteCount { variant.byteCount = bytes }
-            if let duration = probe.duration { variant.duration = duration }
-            variant.check = .verified
-            if variant.isDerived, let size = variant.pixelSize {
-                let foundBest = item.variants.filter { !$0.isDerived }.compactMap(\.pixelSize).max { $0.pixels < $1.pixels }
-                if let foundBest, size.pixels < foundBest.pixels { variant.check = .failed(1) }
-            }
-        }
-        item.variants[index] = variant
-        if let format = variant.format, variant.check == .verified, index == item.variants.firstIndex(where: { $0.id == item.bestID }) {
-            if format == .gif, item.kind == .image { item.kind = .animatedImage }
-        }
-        item.bestID = VariantRanker.best(item.variants)
+        guard !probe.temporary, var item = items[itemID] else { return }
+        item.apply(probe, to: variantID)
         items[itemID] = item
         changed()
     }

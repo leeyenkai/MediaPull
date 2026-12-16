@@ -162,7 +162,9 @@ public enum VideoDownloadFormat: String, CaseIterable, Sendable, Hashable {
             }
             return (format, ["res", "fps", "vcodec:h265", "acodec:aac"], "mp4")
         case .h264MP4:
-            return ("bv*[vcodec^=avc1]\(limit)+ba[acodec^=mp4a]/b[vcodec^=avc1]\(limit)", ["res", "fps", "br"], "mp4")
+            // The same codec test as `codecFamily`, which fills the menu: some sites call H.264 `h264`, not `avc1`
+            // (audit 2026-12-16-16, I16-2).
+            return ("bv*[vcodec~='^(avc|h264)']\(limit)+ba[acodec^=mp4a]/b[vcodec~='^(avc|h264)']\(limit)", ["res", "fps", "br"], "mp4")
         case .originalMP4:
             return ("bv*\(limit)+ba/b\(limit)", ["res", "fps", "br"], "mp4")
         case .webm:

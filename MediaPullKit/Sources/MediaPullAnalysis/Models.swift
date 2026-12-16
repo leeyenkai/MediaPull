@@ -195,6 +195,7 @@ enum ImagePrep {
         guard var src = pixels(image) else { return nil }
         let w = image.width, h = image.height
         let scale = Double(side) / Double(min(w, h))
+        // lint:allow unsafe-int a decoded picture's size scaled down
         let sw = max(side, Int((Double(w) * scale).rounded())), sh = max(side, Int((Double(h) * scale).rounded()))
         var dst = [UInt8](repeating: 0, count: sw * sh * 4)
         let error = src.withUnsafeMutableBytes { s in

@@ -24,6 +24,8 @@ public struct MediaFacts: Codable, Sendable, Hashable {
     public var cameraMake: String?
     public var cameraModel: String?
     public var captureDate: Date?
+    /// The offset from UTC, in seconds, of the clock `captureDate` was written by: where the photo was taken (D-140).
+    public var captureOffset: Int?
     public var latitude: Double?
     public var longitude: Double?
     public var screenCaptureMarker = false
@@ -157,8 +159,12 @@ public struct SourceInfo: Codable, Sendable, Hashable {
     /// The post this file belongs to, when it is one of several (R-4208): its account or site and its id.
     public var postKey: String? {
         guard let postID, (count ?? 1) > 1 else { return nil }
+        // An account's stories share one id (its tray), as do a highlight's items: neither is a post (D-135).
+        if category == "instagram", Self.trayParts.contains(subcategory ?? "") { return nil }
         return "\(sourceName ?? "")\u{0}\(postID)"
     }
+
+    static let trayParts: Set<String> = ["stories", "story", "stories-tray", "highlights", "highlight", "highlights-covers"]
 
     /// "2 of 5" for a file of a post with several files (R-4209).
     public var postPlace: String? {
@@ -246,7 +252,7 @@ public struct AnalysisRecord: Codable, Sendable, Hashable {
     /// Bump when a model or rule changes, so files are analysed again in the background (R-3603).
     public static let currentVersion = 1
     /// Bump when reading facts from files changes: facts are read again, no model runs again (R-4210).
-    public static let currentFactsVersion = 3
+    public static let currentFactsVersion = 4
 
     public var sha256: String
     public var version: Int
@@ -364,6 +370,12 @@ public enum MediaDates {
     public static func effective(facts: MediaFacts?, source: SourceInfo?, created: Date?, modified: Date) -> Date {
         facts?.captureDate ?? source?.date ?? created ?? modified
     }
+
+    /// The time zone of that date's own clock, when it is a capture date that says (D-140); nil for the Mac's.
+    public static func effectiveZone(facts: MediaFacts?) -> TimeZone? {
+        guard facts?.captureDate != nil, let offset = facts?.captureOffset else { return nil }
+        return TimeZone(secondsFromGMT: offset)
+    }
 }
 
 public extension MediaFacts {
@@ -373,10 +385,11 @@ public extension MediaFacts {
         if values.fields.contains(.rating) { out.rating = values.rating }
         if values.fields.contains(.keywords) { out.keywords = values.keywords }
         if values.fields.contains(.taken), let taken = values.taken {
-            if let date = taken.original.flatMap({ MetadataEdit.moment($0, offset: taken.originalOffset) })
-                ?? taken.digitized.flatMap({ MetadataEdit.moment($0, offset: taken.digitizedOffset) })
-            {
-                out.captureDate = date
+            // The offset of whichever date was read, never one date with the other's offset (audit 2026-12-14-5, X7).
+            let original = taken.original.flatMap { MetadataEdit.momentAndOffset($0, offset: taken.originalOffset) }
+            if let read = original ?? taken.digitized.flatMap({ MetadataEdit.momentAndOffset($0, offset: taken.digitizedOffset) }) {
+                out.captureDate = read.date
+                out.captureOffset = read.offset
             }
         }
         if values.fields.contains(.location) {

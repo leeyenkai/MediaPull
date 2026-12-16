@@ -44,7 +44,8 @@ struct LocationPicker: View {
     init(latitude: Double?, longitude: Double?, onPick: @escaping (Double, Double) -> Void, onCancel: @escaping () -> Void) {
         self.onPick = onPick
         self.onCancel = onCancel
-        if let latitude, let longitude {
+        // A file can hold any number as its place (latitude 200, "inf"): only a real coordinate centres the map.
+        if let latitude, let longitude, CLLocationCoordinate2DIsValid(CLLocationCoordinate2D(latitude: latitude, longitude: longitude)) {
             let center = CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
             _position = State(initialValue: .region(MKCoordinateRegion(center: center,
                                                                        span: MKCoordinateSpan(latitudeDelta: 0.2, longitudeDelta: 0.2))))

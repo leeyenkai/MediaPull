@@ -79,7 +79,15 @@ final class DevicesModel: MediaListOwner {
     var cellSize: CGFloat = 132
     var message: String?
     /// Keys of what was imported from the device shown (R-4105), for the ticks.
-    var imported: Set<String> = []
+    var imported: Set<String> = [] {
+        didSet { importRecord = ImportRecord(imported, offsets: importOffsets) }
+    }
+
+    /// The Mac's offset from UTC when each of `imported` was recorded (D-137); set before `imported`.
+    @ObservationIgnored var importOffsets: [String: Int] = [:]
+
+    /// `imported`, ready to ask about a file.
+    private(set) var importRecord = ImportRecord([])
     var importJob: Job?
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var thumbnails: [String: CGImage] = [:]
@@ -134,8 +142,10 @@ final class DevicesModel: MediaListOwner {
         loadTask = Task { [weak self] in
             let found = (try? await source.storages()) ?? []
             let keys = await self?.center.index(for: source).all() ?? []
+            let offsets = await self?.center.index(for: source).allOffsets() ?? [:]
             guard let self, !Task.isCancelled, self.source === source else { return }
             self.storages = found
+            self.importOffsets = offsets
             self.imported = keys
             self.storageID = found.first?.id
             self.load()
@@ -219,8 +229,10 @@ final class DevicesModel: MediaListOwner {
             all += await Self.walk(folders, in: storage, source: source)
             // Clips sit beside their photos; a clip chosen alone still pairs with a photo in the same listing.
             let imported = onlyNew ? await index.all() : []
+            let offsets = onlyNew ? await index.allOffsets() : [:]
             let existing = await Task.detached(priority: .userInitiated) { Self.existingKeys(in: destination) }.value
-            let plan = ImportPlan.make(all, imported: imported, existing: onlyNew ? existing : [], includeClips: includeClips)
+            let plan = ImportPlan.make(all, imported: imported, offsets: offsets, existing: onlyNew ? existing : [],
+                                       includeClips: includeClips)
             job.total = plan.items.count
             job.skipped = 0
             if plan.skipped > 0 { job.notes.append("\(plan.skipped) imported before, or already in “\(destination.lastPathComponent)”") }
@@ -242,6 +254,7 @@ final class DevicesModel: MediaListOwner {
         job.saved = outcome.placed.count
         job.failed = outcome.failed.count
         job.failures = outcome.failed.map { ($0.entry.id, "\($0.entry.name): \($0.message)") }
+        importOffsets = await index.allOffsets()
         imported = await index.all()
         revision += 1
         if !outcome.failed.isEmpty {
@@ -296,6 +309,7 @@ final class DevicesModel: MediaListOwner {
         let index = center.index(for: source)
         Task {
             await index.forget()
+            importOffsets = [:]
             imported = []
             revision += 1
         }
@@ -334,12 +348,12 @@ final class DevicesModel: MediaListOwner {
         var info = GridCellInfo(title: entry.name, detail: entry.format?.label ?? entry.fileExtension.uppercased(),
                                 secondary: Format.bytes(entry.size))
         if entry.kind == .video { info.kindSymbol = "play.fill"; info.placeholderSymbol = "film" }
-        if imported.contains(entry.importKey) {
+        if importRecord.holds(entry) {
             info.dimmed = true
             info.stateSymbol = "checkmark.circle.fill"
             info.stateColor = .secondaryLabelColor
         }
-        info.stamp = "\(imported.contains(entry.importKey))"
+        info.stamp = "\(importRecord.holds(entry))"
         return info
     }
 
@@ -391,7 +405,7 @@ final class DevicesModel: MediaListOwner {
         case .size: return entry.isFolder ? "" : Format.bytes(entry.size)
         case .kind:
             if entry.isFolder { return "Folder" }
-            return (entry.format?.label ?? entry.fileExtension.uppercased()) + (imported.contains(entry.importKey) ? " · Imported" : "")
+            return (entry.format?.label ?? entry.fileExtension.uppercased()) + (importRecord.holds(entry) ? " · Imported" : "")
         default: return ""
         }
     }

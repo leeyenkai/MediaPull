@@ -13,7 +13,8 @@ Read the relevant section of the spec before writing or refactoring code. If a r
 Status: version 1.9 implemented: version 1.8, plus formats, units and posts (section 42, D-119 to D-122), drives (section 43, D-123), the Map &
 Timeline pane (section 44, D-124), photo metadata edits (section 45, D-125, D-126) and the Edit/Frame section (section 46,
 D-127 to D-134: photo adjustments, frames, text and shapes, video and audio editing, export; audited in 14 rounds,
-`docs/audits/2026-11-21-*.md`); and the Devices section (section 41, D-115 to D-118: phones and cameras over USB, read-only)
+`docs/audits/2026-11-21-*.md`); 1.9.2 adds the fixes of a 20-round audit of saving, Instagram, files and editing (D-135 to
+D-157, `docs/audits/2026-12-14-*.md` to `2026-12-16-*.md`, ending in two rounds with nothing above Minor); and the Devices section (section 41, D-115 to D-118: phones and cameras over USB, read-only)
 and Organise parity (D-114: duplicates, analysis progress and a Details tab in Organise); version 1.8 itself (account folder updates, conformance ledger, invariant lints and audit protocol; then FileOps,
 Save As, notes, file details with a map, post details kept and Profile views, D-107 to D-113; on top of 1.7: on-device analysis, Library search and filters, the Organise section, people, Icon, List and Column views). Personal tool, not a public release. See "Implementation status" at the top of the spec for what is verified and what still needs a person (drag and drop, Quick Look, a signed-in Instagram pull and update).
 
@@ -83,7 +84,7 @@ MediaPull/                        (project root, inside an iCloud-synced Desktop
   `--selftest-duplicates`, `--selftest-video`, `--selftest-zoom <points>`, `--selftest-pullsheet <account>`,
   `--selftest-video-download <page url>` (downloads a 360p H.264 copy and the audio), `--selftest-views` (Icon, List and Column views),
   `--selftest-galleries <file>` (downloads the first 3 items from each address in the file through the whole app),
-  `--selftest-update` (offline: a stand-in bridge replays an account update into an existing folder), `--selftest-downloads-list <a|b|c>`,
+  `--selftest-update` (offline: a stand-in bridge replays an account update into an existing folder; also the paste and notes checks), `--selftest-downloads-list <a|b|c>`,
   `--selftest-analyse <folder>` (copies the folder into the test library, analyses it with faces on, checks no sockets open, searches,
   filters, sorts it in Organise and undoes the sort, comparing checksums), `--selftest-save-as` (offline: Save As of Instagram,
   video and gallery downloads, never redirected), `--selftest-details` (a photo's camera, date and place, maps off; add
@@ -136,7 +137,10 @@ MediaPull/                        (project root, inside an iCloud-synced Desktop
 - No sheets for everyday work (D-69): downloads live in the Downloads pane, Organise previews and People are in the Organise pane, folder renames are inline. Pop-ups only for errors and confirmations of destructive actions.
 - ⌘+/⌘-/⌘0 zoom the web page; ⌥⌘+/⌥⌘- change thumbnail size.
 - `LibraryItem` is taken by the SDK; the analysis file type is `MediaEntry`.
-- Vision's accurate text recognition fails on macOS 27.0.x; the Analyzer falls back to fast mode for the session.
+- Vision's accurate text recognition fails on macOS 27.0.x and after its first request on 27.2.1; the Analyzer falls back
+  to fast mode and, when its probe picture fails again too, remembers the failing system build (D-152, D-154). Its first
+  use elsewhere compiles a model and can hold analysis for minutes on a busy Mac (a cancel does not free it); self-tests
+  use fast mode only (D-149).
 - The bundled Python runs with `-I`, so the bridge finds its modules only through the `paths` list in each request.
 - Video trimming must stay passthrough (no re-encode); frame grabs use zero time tolerance.
 - Collect has one save folder per window: `WindowModel.saveFolder` (the Library pane's selected folder, else the default root). Save, Downloads

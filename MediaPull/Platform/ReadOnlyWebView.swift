@@ -2,8 +2,8 @@ import AppKit
 import SwiftUI
 import WebKit
 
-/// A web view that refuses drags carrying files, so no file on this Mac can be dropped onto a web
-/// page (SPEC R-508). Text and links can still be dropped to navigate.
+/// A web view that refuses drags and pastes carrying files or pictures, so no file on this Mac can reach a web page (SPEC
+/// R-508, D-136). Text and links can still be dropped to navigate, and text can be pasted.
 final class ReadOnlyWebView: WKWebView {
     private static let fileTypes: Set<NSPasteboard.PasteboardType> = {
         var types: Set<NSPasteboard.PasteboardType> = [.fileURL, .fileContents, NSPasteboard.PasteboardType("NSFilenamesPboardType")]
@@ -11,6 +11,8 @@ final class ReadOnlyWebView: WKWebView {
             types.insert(NSPasteboard.PasteboardType(identifier))
         }
         types.insert(DragTypes.items)
+        // Picture data is a file's content too (D-136).
+        types.formUnion([.tiff, .png, .pdf, .rtfd, NSPasteboard.PasteboardType("public.jpeg"), NSPasteboard.PasteboardType("public.heic")])
         return types
     }()
 
@@ -27,7 +29,63 @@ final class ReadOnlyWebView: WKWebView {
         switch item.action {
         case #selector(undo(_:)): pageUndo.canUndo
         case #selector(redo(_:)): pageUndo.canRedo
+        case let action? where Self.pasteActions.contains(action) && Self.refusesPaste(pasteboard): false
         default: super.validateUserInterfaceItem(item)
+        }
+    }
+
+    // MARK: Paste (D-136)
+
+    /// The pasteboard a paste reads: the general one, or a private one in the self-test.
+    var pasteboard: NSPasteboard = .general
+
+    private static let pasteActions: Set<Selector> = [
+        NSSelectorFromString("paste:"), NSSelectorFromString("pasteAsPlainText:"), NSSelectorFromString("pasteAsRichText:"),
+    ]
+
+    /// Whether a paste would hand the page a file or a picture from this Mac. Checked here, natively, because a page can take
+    /// the injected guard's listeners away (`document.open()` erases them), and image data is a file's content too.
+    static func refusesPaste(_ board: NSPasteboard) -> Bool {
+        let types = Set(board.types ?? [])
+        if !types.isDisjoint(with: fileTypes) || types.contains(.init("com.apple.flat-rtfd")) { return true }
+        return board.canReadObject(forClasses: [NSImage.self], options: nil)
+    }
+
+    @objc func paste(_ sender: Any?) {
+        forwardPaste(#selector(paste(_:)), sender)
+    }
+
+    @objc func pasteAsPlainText(_ sender: Any?) {
+        forwardPaste(#selector(pasteAsPlainText(_:)), sender)
+    }
+
+    @objc func pasteAsRichText(_ sender: Any?) {
+        forwardPaste(#selector(pasteAsRichText(_:)), sender)
+    }
+
+    /// Hands an allowed paste to WebKit's own implementation (these actions are not in its public interface, so `super`
+    /// cannot name them).
+    private func forwardPaste(_ action: Selector, _ sender: Any?) {
+        guard !Self.refusesPaste(pasteboard) else {
+            NSSound.beep()
+            return
+        }
+        typealias Action = @convention(c) (AnyObject, Selector, Any?) -> Void
+        // Only what WebKit implements: another action's implementation would be the forwarding stub, which raises.
+        guard class_getInstanceMethod(WKWebView.self, action) != nil,
+              let implementation = class_getMethodImplementation(WKWebView.self, action) else { return }
+        unsafeBitCast(implementation, to: Action.self)(self, action, sender)
+    }
+
+    /// The page's own context menu pastes inside WebKit, past the responder chain: its Paste items go while a paste would be
+    /// refused.
+    override func willOpenMenu(_ menu: NSMenu, with event: NSEvent) {
+        super.willOpenMenu(menu, with: event)
+        guard Self.refusesPaste(pasteboard) else { return }
+        for item in menu.items where item.action.map(Self.pasteActions.contains) ?? false
+            || (item.identifier?.rawValue.localizedCaseInsensitiveContains("paste") ?? false)
+        {
+            menu.removeItem(item)
         }
     }
 
@@ -92,5 +150,49 @@ extension ReadOnlyWebView {
             view = current.superview
         }
         return false
+    }
+}
+
+extension ReadOnlyWebView {
+    /// For the self-test (R-508, D-136): files and pictures are refused and text is not, and a page that took the injected
+    /// guard's listeners away with `document.open()` still never receives a pasted file. Uses a private pasteboard.
+    @MainActor
+    static func checkPasteGuard() async -> (pass: Bool, detail: String) {
+        let board = NSPasteboard(name: NSPasteboard.Name("MediaPull.selftest.\(UUID().uuidString)"))
+        defer { board.releaseGlobally() }
+        board.clearContents()
+        board.writeObjects([URL(fileURLWithPath: "/etc/hosts") as NSURL])
+        let file = refusesPaste(board)
+        board.clearContents()
+        let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 4, pixelsHigh: 4, bitsPerSample: 8, samplesPerPixel: 4,
+                                      hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
+        board.setData(bitmap?.tiffRepresentation, forType: .tiff)
+        let picture = refusesPaste(board)
+        board.clearContents()
+        board.setString("plain words", forType: .string)
+        let text = !refusesPaste(board)
+
+        board.clearContents()
+        board.writeObjects([URL(fileURLWithPath: "/etc/hosts") as NSURL])
+        // Without the injected guard, so only the web view's own refusal can keep the paste out (the guard has a test of
+        // its own); the page records any paste that reaches it.
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        let web = ReadOnlyWebView(frame: NSRect(x: 0, y: 0, width: 300, height: 200), configuration: configuration)
+        web.pasteboard = board
+        // Port 9 on the loopback address refuses at once: nothing leaves the Mac.
+        web.loadHTMLString("<html><body contenteditable>x</body></html>", baseURL: URL(string: "http://127.0.0.1:9/"))
+        for _ in 0 ..< 100 where web.isLoading {
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        _ = try? await web.evaluateJavaScript("""
+            document.open(); document.write('<html><body contenteditable>pasted here</body></html>'); document.close();
+            window.__pasted = 0; window.addEventListener('paste', () => { window.__pasted += 1; }); document.body.focus(); true
+            """)
+        web.paste(nil)
+        try? await Task.sleep(for: .milliseconds(300))
+        let reached = (try? await web.evaluateJavaScript("window.__pasted")) as? Int ?? -1
+        let pass = file && picture && text && reached == 0
+        return (pass, "file refused \(file), picture refused \(picture), text allowed \(text), pastes that reached the page \(reached)")
     }
 }

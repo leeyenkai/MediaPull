@@ -206,12 +206,7 @@ public enum AccountFolders {
                 : (try? Data(contentsOf: sidecar)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
             // The metadata says which item a file is; the name is read only when the metadata does not name the media
             // itself (files saved before 1.8, or no metadata at all).
-            if let metadata, (metadata["category"] as? String) == "instagram" {
-                index.identities.formUnion(InstagramIdentity.identities(fileName: "", metadata: metadata))
-                if metadata["media_id"] == nil { index.identities.formUnion(InstagramIdentity.identities(fileName: name)) }
-            } else {
-                index.identities.formUnion(InstagramIdentity.identities(fileName: name))
-            }
+            index.identities.formUnion(InstagramIdentity.fileIdentities(fileName: name, metadata: metadata))
         }
         return index
     }

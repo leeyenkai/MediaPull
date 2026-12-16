@@ -153,11 +153,9 @@ private struct TimelineView: View {
                     dragTo = value.location.x
                 }
                 .onEnded { value in
-                    guard step > 0 else { return }
-                    let low = Int(max(0, min(value.startLocation.x, value.location.x)) / step)
-                    let high = Int(min(width - 1, max(value.startLocation.x, value.location.x)) / step)
-                    let chosen = buckets[min(low, buckets.count - 1) ... min(high, buckets.count - 1)].flatMap(\.ids)
-                    onChoose(chosen)
+                    guard let range = Timeline.buckets(between: value.startLocation.x, and: value.location.x, width: width,
+                                                       count: buckets.count) else { return }
+                    onChoose(buckets[range].flatMap(\.ids))
                 })
         }
     }

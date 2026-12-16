@@ -100,6 +100,7 @@ struct JobRow: View {
                 if case let .waiting(until, _) = job.state {
                     // R-1902: waiting shows a countdown, updated each second.
                     TimelineView(.periodic(from: .now, by: 1)) { context in
+                        // lint:allow unsafe-int a cooldown MediaPull set itself
                         let left = max(0, Int(until.timeIntervalSince(context.date).rounded(.up)))
                         Text("\(job.state.label) · \(left / 60):\(String(format: "%02d", left % 60)) left").foregroundStyle(stateColor)
                     }

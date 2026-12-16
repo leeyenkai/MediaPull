@@ -1,4 +1,5 @@
 import AppKit
+import MediaPullCore
 import Quartz
 import UniformTypeIdentifiers
 
@@ -98,8 +99,10 @@ enum Format {
     }
 
     static func duration(_ seconds: Double) -> String {
-        guard seconds.isFinite, seconds >= 0 else { return "" }
-        let total = Int(seconds.rounded())
+        // A page or a file header can claim any length: past what MediaPull believes there is nothing useful to show
+        // (D-136, D-137).
+        guard let seconds = SafeNumber.seconds(seconds), let total = SafeNumber.int(seconds.rounded(), in: 0 ... Int(SafeNumber.maxSeconds))
+        else { return "" }
         if total >= 3600 { return String(format: "%d:%02d:%02d", total / 3600, (total / 60) % 60, total % 60) }
         return String(format: "%d:%02d", total / 60, total % 60)
     }

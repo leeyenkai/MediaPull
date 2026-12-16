@@ -93,6 +93,11 @@ final class WindowModel: Identifiable, MediaGridOwner {
 
     var selection: Set<String> = []
     var states: [String: ItemState] = [:]
+    /// The file each saved item was saved as, as it was then (size, date, file number): a later save skips the item only
+    /// while that file is still the one saved (D-138 (1)).
+    @ObservationIgnored var savedStamps: [String: FileStamp] = [:]
+    /// The version each of those was saved from: a later save skips the item only while that is still its best (D-139).
+    @ObservationIgnored var savedVersions: [String: String] = [:]
     var gridRevision = 0
     /// Thumbnail size in the Extracted grid, set by the zoom slider, pinch, ⌘+ and ⌘- (SPEC R-1001a).
     var cellSize: CGFloat = AppModel.shared.preferences.thumbnailSize {
@@ -412,6 +417,8 @@ final class WindowModel: Identifiable, MediaGridOwner {
             }.value
             let found = await store.archivedPaths(for: Array(keys.keys))
             guard let self, !found.isEmpty else { return }
+            // Marked only: an item found in the library by its address may be another picture now (a shared placeholder's
+            // address), so a save still downloads it (D-139).
             for (key, path) in found {
                 if let id = keys[key], self.states[id] == nil { self.states[id] = .duplicate(URL(fileURLWithPath: path)) }
             }
@@ -532,6 +539,22 @@ final class WindowModel: Identifiable, MediaGridOwner {
         if needsBest, !best.requiresEngine, best.origin != .engineThumbnail, !best.hasFailed { targets.append(best) }
         if let confirmed = item.bestConfirmed, confirmed.id != best.id, confirmed.pixelSize == nil, !confirmed.requiresEngine {
             targets.append(confirmed)
+        }
+        // A guess is measured against the best version the page lists, so ranking and saving have a size to compare
+        // (audit 2026-12-15-8, B8-1).
+        if best.sizeIsGuessed, let listedID = VariantRanker.best(item.variants.filter { !$0.sizeIsGuessed && !$0.hasFailed }),
+           let listed = item.variants.first(where: { $0.id == listedID }), listed.pixelSize == nil, !listed.requiresEngine,
+           listed.origin != .engineThumbnail, !targets.contains(where: { $0.id == listed.id })
+        {
+            targets.append(listed)
+        }
+        // A player's other sources (a quality list) are measured too, so the largest is saved (audit 2026-12-15-7, S7-3).
+        if item.kind == .video {
+            let others = item.variants.filter { variant in
+                variant.pixelSize == nil && !variant.requiresEngine && !variant.hasFailed && variant.format?.kind == .video
+                    && !targets.contains { $0.id == variant.id }
+            }
+            targets += others.prefix(4)
         }
         for variant in targets where !probing.contains(variant.id) {
             guard let scheme = variant.url.scheme, ["http", "https", "data"].contains(scheme) else { continue }
@@ -1297,7 +1320,17 @@ final class WindowModel: Identifiable, MediaGridOwner {
 
     /// The item's best file in a cache folder, for Quick Look and the inspector preview.
     func previewFile(for item: MediaItem) async -> URL? {
-        if let saved = states[item.id]?.savedURL, FileManager.default.fileExists(atPath: saved.path) { return saved }
+        // Only a file this window saved for the best version now: a library file found by the item's address may be
+        // another picture by now (D-139), and a larger version may have turned up since (audit 2026-12-16-16, E16-3).
+        // An engine item has one version, so a file this window's pull saved for it is its own (B17-1). One found in the
+        // library by its key is not: an address, a highlight's cover or a profile picture keeps its key when its picture
+        // changes (I18-1, I20-1; D-157 (2) replaces D-156 (2)).
+        let pulled = item.source.engine != nil && { if case .saved = states[item.id] { true } else { false } }()
+        if let saved = states[item.id]?.savedURL, savedVersions[item.id] == item.bestID || pulled,
+           FileManager.default.fileExists(atPath: saved.path)
+        {
+            return saved
+        }
         if let local = item.variants.first(where: { $0.url.isFileURL && FileManager.default.fileExists(atPath: $0.url.path) }) {
             return local.url
         }

@@ -327,7 +327,9 @@ public final class PDFImageExtractor {
         }
     }
 
-    static func arraySpace(_ array: CGPDFArrayRef) -> (CGColorSpace, Int)? {
+    /// `depth`: an Indexed space's base is read once more at most; a PDF can make an array its own base, which recursed
+    /// until the stack ran out (audit 2026-12-14-3, D-137).
+    static func arraySpace(_ array: CGPDFArrayRef, depth: Int = 0) -> (CGColorSpace, Int)? {
         var kindPointer: UnsafePointer<CChar>?
         guard CGPDFArrayGetName(array, 0, &kindPointer), let kindPointer else { return nil }
         switch String(cString: kindPointer) {
@@ -351,7 +353,7 @@ public final class PDFImageExtractor {
                 base = deviceSpace(String(cString: baseName))
             } else {
                 var baseArray: CGPDFArrayRef?
-                if CGPDFArrayGetArray(array, 1, &baseArray), let baseArray { base = arraySpace(baseArray) }
+                if depth == 0, CGPDFArrayGetArray(array, 1, &baseArray), let baseArray { base = arraySpace(baseArray, depth: 1) }
             }
             guard let base else { return nil }
             var high: CGPDFInteger = 0

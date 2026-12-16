@@ -21,6 +21,16 @@ public enum SafeNumber {
         return min(max(value, range.lowerBound), range.upperBound)
     }
 
+    /// The longest media length MediaPull believes: about 31 years. A file's header can claim 2^63 seconds, which traps
+    /// every conversion to an integer or a `Duration` (audit 2026-12-14-3, D-137).
+    public static let maxSeconds: Double = 1e9
+
+    /// A media length in seconds from a file's header, or nil when it is not a believable one.
+    public static func seconds(_ value: Double?) -> Double? {
+        guard let value, value.isFinite, value >= 0, value <= maxSeconds else { return nil }
+        return value
+    }
+
     /// An integer in `range`, or nil when the value is not a finite number.
     public static func int(_ value: Double?, in range: ClosedRange<Int> = Int(Int32.min) ... Int(Int32.max)) -> Int? {
         guard let value, value.isFinite else { return nil }

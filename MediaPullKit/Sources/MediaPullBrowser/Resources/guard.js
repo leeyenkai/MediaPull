@@ -16,5 +16,14 @@
       if (event.dataTransfer) event.dataTransfer.dropEffect = "none";
     }
   };
-  for (const name of ["paste", "drop", "dragenter", "dragover"]) window.addEventListener(name, block, true);
+  // Adding the same listener twice keeps one, so arming again is always safe.
+  const arm = () => {
+    for (const name of ["paste", "drop", "dragenter", "dragover"]) window.addEventListener(name, block, true);
+  };
+  arm();
+  // D-136: document.open() erases every listener on the window, this world's included, but not mutation observers. It
+  // replaces the document's children, so an observer on the document itself arms the guard again.
+  try {
+    new MutationObserver(arm).observe(document, { childList: true });
+  } catch (error) {}
 })();

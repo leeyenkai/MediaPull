@@ -242,6 +242,9 @@ public struct MediaVariant: Identifiable, Hashable, Sendable {
     /// Variants that only an engine can download (DASH manifests, `ytdl:` URLs).
     public var requiresEngine: Bool
     public var codecs: [String]
+    /// Every way the page named this address, whichever came first (a meta tag, then a lightbox link; a fetch, then an
+    /// element): what a version is never depends on the order it was seen in (D-149 (6); S-1, B12-2, S13-1).
+    public var seenAs: Set<VariantOrigin> = []
 
     public init(
         id: String,
@@ -268,6 +271,7 @@ public struct MediaVariant: Identifiable, Hashable, Sendable {
         self.byteCount = byteCount
         self.duration = duration
         self.origin = origin
+        seenAs = [origin]
         self.rule = rule
         self.check = check
         self.expiresAt = expiresAt
@@ -276,6 +280,30 @@ public struct MediaVariant: Identifiable, Hashable, Sendable {
     }
 
     public var isDerived: Bool { origin == .cdnRewrite }
+    /// A picture whose size is a guess until it is measured: a CDN rule's original, a link to a media file, a lazy-load
+    /// address, a meta tag's or a fetched picture with no listed width (an og:image, a preloaded original, S9-1). It ranks
+    /// first until measured, and a save compares it with the next version when it turns out narrower (D-143, D-144,
+    /// D-145). A video source is never a guess: unmeasured, it counts as the size playing (D-145).
+    public var sizeIsGuessed: Bool {
+        if isDerived || origin == .link { return true }
+        guard declaredWidth == nil else { return false }
+        if origin == .lazy { return true }
+        return (origin == .meta || origin == .network) && (format?.kind == .image || format?.kind == .animatedImage)
+    }
+    /// An address with no format named that is a picture's: anything but a `blob:` (never measured) that was seen as a
+    /// picture at least once, whatever it was seen as first (A18-5; S19-1, D-149 (6)).
+    private var isPictureAddress: Bool {
+        url.scheme?.lowercased() != "blob" && !seenAs.union([origin]).isSubset(of: [.audio, .video, .poster])
+    }
+
+    /// A listed picture whose size nothing tells: no width listed and not measured (a `<source>` the browser did not
+    /// choose, an x-descriptor, an `<img>`'s own `src`), whether or not its address names a format (an image service's
+    /// `photo?w=1600`, A17-1). It ranks above every size known, and is saved as a guess is, so a measured placeholder
+    /// beside it never passes it by (D-153 (1)); unlike a guess it is never passed by when it fails for a while.
+    public var sizeIsUnknown: Bool {
+        !sizeIsGuessed && !hasFailed && pixelSize == nil && declaredWidth == nil && origin != .engineThumbnail
+            && format != .svg && (format?.kind == .image || format == nil && isPictureAddress)
+    }
     public var hasFailed: Bool {
         if case .failed = check { return true }
         return false
@@ -456,9 +484,18 @@ public struct MediaItem: Identifiable, Sendable {
         }
     }
 
-    /// Size to show and filter on: the largest size actually known for this item.
+    /// Size to show and filter on: the best version's. Unknown while the best is not measured yet: a placeholder's size
+    /// (a blur-up preview, a 1 × 1 spacer) would hide the photo behind it as tiny, and a hidden item is never measured
+    /// (S-3, B9-3, audit 2026-12-16-15, S15-1). An unmeasured video source counts as the source playing, as it ranks
+    /// (round 16, S16-5). Once the best has failed, the largest size known.
     public var displaySize: PixelSize? {
-        if let size = best?.pixelSize { return size }
+        if let best {
+            if let size = best.pixelSize { return size }
+            if !best.hasFailed {
+                guard VariantRanker.isVideoSource(best) else { return nil }
+                return variants.filter(VariantRanker.isVideoSource).compactMap(\.pixelSize).max { $0.pixels < $1.pixels }
+            }
+        }
         return variants.compactMap(\.pixelSize).max { $0.pixels < $1.pixels }
     }
 

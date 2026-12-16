@@ -159,7 +159,7 @@ struct DeviceMediaPane: View {
         let media = devices.media.count, folders = devices.folders.count
         if folders > 0 { parts.append("\(folders) folder\(folders == 1 ? "" : "s")") }
         parts.append("\(media) file\(media == 1 ? "" : "s")")
-        let done = devices.media.count { devices.imported.contains($0.importKey) }
+        let done = devices.media.count { devices.importRecord.holds($0) }
         if done > 0 { parts.append("\(done) imported") }
         if !devices.selection.isEmpty { parts.append("\(devices.selection.count) selected") }
         return parts.joined(separator: " · ")
@@ -176,7 +176,7 @@ struct DeviceImportPane: View {
     /// folders inside is walked when importing, so its count is not known yet (D-132).
     private var newCount: Int? {
         guard devices.source != nil, devices.folders.isEmpty, !devices.media.isEmpty else { return nil }
-        return devices.media.count { !devices.imported.contains($0.importKey) }
+        return devices.media.count { !devices.importRecord.holds($0) }
     }
 
     var body: some View {

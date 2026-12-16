@@ -71,7 +71,10 @@ struct EditorView: View {
             if let message = model.message, model.isImage {
                 Text(message).font(.callout).foregroundStyle(.orange)
             }
-            if model.hasGainMap, model.isCropped {
+            if model.hasGainMap, !model.turnKeepsHDR {
+                Text("An edited copy of this HDR photo is saved without its HDR.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if model.hasGainMap, model.isCropped {
                 Text("A cropped copy of this HDR photo is saved without its HDR. Turning or flipping it alone keeps it.")
                     .font(.caption).foregroundStyle(.secondary)
             }

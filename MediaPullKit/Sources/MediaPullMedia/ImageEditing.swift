@@ -128,6 +128,15 @@ public enum ImageEditing {
         }
     }
 
+    /// Whether a turn or flip alone keeps the photo's HDR: ImageIO will not rewrite the orientation of a HEIC with an ISO
+    /// gain map, so that one is re-encoded without it (audit 2026-12-15-9, E9-1).
+    public static func turnKeepsGainMap(_ url: URL) -> Bool {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return true }
+        let heic = (CGImageSourceGetType(source) as String?).map { $0.contains("heic") || $0.contains("heif") } ?? false
+        let index = CGImageSourceGetPrimaryImageIndex(source)
+        return !(heic && CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, index, kCGImageAuxiliaryDataTypeISOGainMap) != nil)
+    }
+
     /// A rotate or flip of a JPEG or HEIC without re-encoding (R-3202, D-34 as amended, R-4203): the image data is copied
     /// as it is and only the orientation tag changes.
     public static func writeReoriented(_ source: URL, by edit: Reorientation, to output: URL) throws {

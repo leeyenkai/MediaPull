@@ -19,6 +19,30 @@ public actor VectorStore {
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         vectorURL = folder.appendingPathComponent("\(name).vec")
         idURL = folder.appendingPathComponent("\(name).ids")
+        let read = Self.read(idURL: idURL, vectorURL: vectorURL, dimension: dimension)
+        ids = read.ids
+        vectors = read.vectors
+        rowByID = Dictionary(read.ids.enumerated().map { ($1, $0) }, uniquingKeysWith: { _, b in b })
+        let rows = read.ids.count
+        // A torn append leaves one file longer than the other; later rows must line up again.
+        if read.idBytes != rows * 32 {
+            Self.truncate(idURL, to: rows * 32)
+        }
+        if read.vectorBytes != rows * dimension * 2 {
+            Self.truncate(vectorURL, to: rows * dimension * 2)
+        }
+        if excludeFromBackup {
+            for url in [vectorURL, idURL] {
+                if !FileManager.default.fileExists(atPath: url.path) {
+                    FileManager.default.createFile(atPath: url.path, contents: nil)
+                }
+                Self.exclude(url)
+            }
+        }
+    }
+
+    /// The rows both files hold, and each file's length.
+    static func read(idURL: URL, vectorURL: URL, dimension: Int) -> (ids: [Data], vectors: [UInt16], idBytes: Int, vectorBytes: Int) {
         let idData = (try? Data(contentsOf: idURL)) ?? Data()
         let vecData = (try? Data(contentsOf: vectorURL)) ?? Data()
         let rows = min(idData.count / 32, vecData.count / (dimension * 2))
@@ -32,24 +56,7 @@ public actor VectorStore {
             .withUnsafeMutableBytes { dst in vecData.withUnsafeBytes { src in
                 dst.copyMemory(from: UnsafeRawBufferPointer(rebasing: src[0 ..< rows * dimension * 2]))
             } }
-        self.ids = ids
-        self.vectors = vectors
-        rowByID = Dictionary(ids.enumerated().map { ($1, $0) }, uniquingKeysWith: { _, b in b })
-        // A torn append leaves one file longer than the other; later rows must line up again.
-        if idData.count != rows * 32 {
-            Self.truncate(idURL, to: rows * 32)
-        }
-        if vecData.count != rows * dimension * 2 {
-            Self.truncate(vectorURL, to: rows * dimension * 2)
-        }
-        if excludeFromBackup {
-            for url in [vectorURL, idURL] {
-                if !FileManager.default.fileExists(atPath: url.path) {
-                    FileManager.default.createFile(atPath: url.path, contents: nil)
-                }
-                Self.exclude(url)
-            }
-        }
+        return (ids, vectors, idData.count, vecData.count)
     }
 
     static func exclude(_ url: URL) {
@@ -214,10 +221,28 @@ public actor VectorStore {
     }
 
     func rewrite() {
-        // lint:allow silent-write a failed rewrite keeps the old files, which load aligned (see init); vectors are made again
-        try? ids.reduce(Data(), +).write(to: idURL, options: .atomic)
-        // lint:allow silent-write as above
-        try? vectors.withUnsafeBufferPointer { Data(buffer: $0) }.write(to: vectorURL, options: .atomic)
+        // Both files are written beside the old ones first and replace them only when both are whole, so a full disk never
+        // leaves new ids with old vectors, every row then taking a neighbour's vector (audit 2026-12-16-12, E12-1). The
+        // ids are joined once, not added one by one to a growing copy (E11-1).
+        let newIDs = idURL.appendingPathExtension("new"), newVectors = vectorURL.appendingPathExtension("new")
+        do {
+            try vectors.withUnsafeBufferPointer { Data(buffer: $0) }.write(to: newVectors)
+            try Data(ids.joined()).write(to: newIDs)
+            guard rename(newVectors.path, vectorURL.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+            // lint:allow silent-write a rename within one folder needs no space, so it does not fail where the writes succeeded
+            _ = rename(newIDs.path, idURL.path)
+        } catch {
+            // lint:allow silent-write a failed rewrite keeps the old files, which load aligned (see init); vectors are made again
+            try? FileManager.default.removeItem(at: newVectors)
+            // lint:allow silent-write as above
+            try? FileManager.default.removeItem(at: newIDs)
+            // Memory follows the files kept, so later rows are written where the files have them (audit 2026-12-16-13,
+            // E13-2). The rows not removed stay as orphans no key reaches, until Delete All (E14-2).
+            let kept = Self.read(idURL: idURL, vectorURL: vectorURL, dimension: dimension)
+            ids = kept.ids
+            vectors = kept.vectors
+            rowByID = Dictionary(kept.ids.enumerated().map { ($1, $0) }, uniquingKeysWith: { _, b in b })
+        }
         // An atomic write replaces the file, and the exclusion with it.
         if excludeFromBackup {
             Self.exclude(idURL)

@@ -14,7 +14,7 @@
     "data-src", "data-srcset", "data-lazy", "data-lazy-src", "data-lazy-srcset", "data-original", "data-full",
     "data-full-src", "data-zoom-image", "data-large_image", "data-hires", "data-bg", "data-background",
     "data-background-image", "data-image", "data-img", "data-fullsize", "data-large", "data-highres", "data-orig-file",
-    "data-large-file", "data-src-retina", "data-pin-media",
+    "data-large-file", "data-src-retina",
   ];
   const MAX_DATA_URI = 8 * 1024 * 1024;
   const MAX_ITEMS = 500;
@@ -174,27 +174,78 @@
     return !!url && MEDIA_EXT.test(url) && !SEGMENT_EXT.test(url);
   }
 
+  // D-135: an <img> showing a picture none of whose addresses it offered before (a lightbox's single image, a slideshow,
+  // a recycled list row) starts a new group, since it is another picture rather than another size of the same one.
+  // D-136: an address other elements offer too (a lazy-load placeholder every row shows) says nothing about which picture
+  // an element shows, so it is left out of that comparison; a recycled row keeping its placeholder still starts a group.
+  const offered = new WeakMap();
+  const elementIds = new WeakMap();
+  let nextElement = 1;
+  const firstElementOf = new Map();
+  const shared = new Set();
+  function pictureGroup(element, found) {
+    let elementId = elementIds.get(element);
+    if (!elementId) {
+      elementId = nextElement++;
+      elementIds.set(element, elementId);
+    }
+    const urls = [];
+    for (const entry of found) {
+      const url = /^(data|blob):/i.test(entry[0]) ? entry[0] : absolute(entry[0]);
+      if (!url) continue;
+      urls.push(url);
+      const first = firstElementOf.get(url);
+      if (first === undefined) {
+        if (firstElementOf.size < 50000) firstElementOf.set(url, elementId);
+      } else if (first !== elementId) {
+        shared.add(url);
+      }
+    }
+    const own = urls.filter((url) => !shared.has(url));
+    const known = offered.get(element);
+    if (known && own.length && !own.some((url) => known.has(url))) {
+      groups.set(element, nextGroup++);
+      offered.set(element, new Set(urls));
+    } else {
+      const set = known || new Set();
+      for (const url of urls) if (set.size < 200) set.add(url);
+      offered.set(element, set);
+    }
+    return groupOf(element);
+  }
+
   function processImage(img) {
-    const g = groupOf(img);
     const alt = textFor(img);
+    const found = [];
+    const add = (raw, kind, extra) => { if (raw && typeof raw === "string") found.push([raw, kind, extra]); };
     const current = img.currentSrc || img.src;
+    // A picture chosen from a srcset or <picture> reports its size divided by its density (a 1600w file shown at 2x
+    // reads 800 wide), so its size is left for the probe (audit 2026-12-15-6, S6-2).
+    const chosen = !!img.srcset || !!(img.parentElement && img.parentElement.tagName === "PICTURE");
     if (current) {
-      push(current, "img", {
-        w: img.naturalWidth || undefined, h: img.naturalHeight || undefined,
-        dw: img.clientWidth || undefined, dh: img.clientHeight || undefined, alt, g,
+      add(current, "img", {
+        w: (!chosen && img.naturalWidth) || undefined, h: (!chosen && img.naturalHeight) || undefined,
+        dw: img.clientWidth || undefined, dh: img.clientHeight || undefined, alt,
       });
     }
-    if (img.srcset) for (const c of parseSrcset(img.srcset)) push(c.url, "srcset", { d: c.d, alt, g });
-    processLazy(img, g, alt);
+    // The element's own src as well, when the browser shows a srcset candidate or a <picture> source instead: it is often
+    // the full-size file (R-902; audit 2026-12-16-16, S16-1). Unsized: it is measured before a save.
+    if (img.getAttribute("src") && img.src && img.src !== current) add(img.src, "img", { alt });
+    if (img.srcset) for (const c of parseSrcset(img.srcset)) add(c.url, "srcset", { d: c.d, alt });
+    processLazy(img, undefined, alt, add);
     const parent = img.parentElement;
     if (parent && parent.tagName === "PICTURE") {
       for (const source of parent.querySelectorAll("source")) {
+        // A lazy-load library's data-srcset is a lazy address, as on an <img> (round 16, S16-2).
+        const lazy = !source.srcset;
         const set = source.srcset || source.getAttribute("data-srcset") || "";
-        for (const c of parseSrcset(set)) push(c.url, "picture", { d: c.d, t: source.type || undefined, alt, g });
+        for (const c of parseSrcset(set)) add(c.url, lazy ? "lazy" : "picture", { d: c.d, t: source.type || undefined, alt });
       }
     }
     const link = img.closest && img.closest("a[href]");
-    if (link && looksLikeMedia(link.href)) push(link.href, "link", { alt, g });
+    if (link && looksLikeMedia(link.href)) add(link.href, "link", { alt });
+    const g = pictureGroup(img, found);
+    for (const [raw, kind, extra] of found) push(raw, kind, Object.assign({}, extra, { g }));
   }
 
   // Lightbox links that open the large image from script: onclick="show('photos/large.jpg')".
@@ -207,37 +258,44 @@
     for (const match of script.matchAll(LIGHTBOX)) push(match[1], "link", { alt: textFor(element), g });
   }
 
-  function processLazy(element, g, alt) {
+  function processLazy(element, g, alt, emit) {
+    const send = emit || push;
     const mediaElement = /^(IMG|SOURCE|VIDEO|AUDIO|PICTURE)$/.test(element.tagName);
     if (/^(IFRAME|SCRIPT|LINK|STYLE|EMBED|OBJECT)$/.test(element.tagName)) return;
     for (const name of LAZY_ATTRS) {
       const value = element.getAttribute(name);
       if (!value) continue;
       if (/srcset/i.test(name) || /\s\d+[wx](,|$)/.test(value)) {
-        for (const c of parseSrcset(value)) push(c.url, "lazy", { d: c.d, alt, g });
+        for (const c of parseSrcset(value)) send(c.url, "lazy", { d: c.d, alt, g });
       } else if (value.indexOf("url(") >= 0) {
-        for (const url of cssURLs(value)) push(url, "css", { g, alt });
+        for (const url of cssURLs(value)) send(url, "css", { g, alt });
       } else if (mediaElement ? (/^(https?:|\/|\.\/|[\w-]+\/)/i.test(value) || looksLikeMedia(value)) : looksLikeMedia(value)) {
-        push(value, "lazy", { alt, g });
+        send(value, "lazy", { alt, g });
       }
     }
   }
 
+  // D-139: a player that loads another episode or lecture into the same element starts a new group, as an <img> does.
   function processMediaElement(element) {
-    const g = groupOf(element);
     const kind = element.tagName === "AUDIO" ? "audio" : "video";
     const drm = !!element.mediaKeys;
     const duration = isFinite(element.duration) && element.duration > 0 ? Math.round(element.duration * 1000) / 1000 : undefined;
     const size = kind === "video" ? { w: element.videoWidth || undefined, h: element.videoHeight || undefined } : {};
+    const found = [];
+    const add = (raw, k, extra) => { if (raw && typeof raw === "string") found.push([raw, k, extra]); };
     const src = element.currentSrc || element.src || element.getAttribute("src");
-    if (src) push(src, kind, Object.assign({ g, drm, dur: duration }, size));
+    if (src) add(src, kind, Object.assign({ drm, dur: duration }, size));
     for (const source of element.querySelectorAll("source")) {
       const value = source.src || source.getAttribute("src") || source.getAttribute("data-src");
-      if (value) push(value, kind, Object.assign({ g, drm, dur: duration, t: source.type || undefined }, size));
+      // Only the source playing has the size shown; the others are measured by a probe (audit 2026-12-15-7, S7-3).
+      const playing = !!source.src && source.src === element.currentSrc;
+      if (value) add(value, kind, Object.assign({ drm, dur: duration, t: source.type || undefined }, playing ? size : {}));
     }
+    processLazy(element, undefined, "", add);
+    const g = pictureGroup(element, found);
+    for (const [raw, k, extra] of found) push(raw, k, Object.assign({}, extra, { g }));
     const poster = element.poster || element.getAttribute("data-poster");
     if (poster) push(poster, "poster", { alt: textFor(element) });
-    processLazy(element, g, "");
   }
 
   function processHead(element) {
@@ -261,22 +319,34 @@
     }
   }
 
-  function processBackground(element) {
+  // `lazy`: the element's own lazy-load addresses, weighed with its background in one go, so a hero that rotates its
+  // background starts a new group with each slide (D-139). An image or player's background is only decoration on it.
+  function processBackground(element, lazy) {
     let style;
     try {
       style = getComputedStyle(element);
     } catch (error) {
+      style = null;
+    }
+    const value = style ? style.backgroundImage : null;
+    const urls = value && value !== "none" && value.indexOf("url(") >= 0 ? cssURLs(value) : [];
+    if (/^(IMG|VIDEO|AUDIO|SOURCE|PICTURE)$/.test(element.tagName)) {
+      if (!urls.length) return;
+      const g = groupOf(element);
+      for (const url of urls) push(url, "css", { g, alt: textFor(element) });
       return;
     }
-    const value = style.backgroundImage;
-    if (!value || value === "none" || value.indexOf("url(") < 0) return;
-    const g = groupOf(element);
-    for (const url of cssURLs(value)) push(url, "css", { g, alt: textFor(element) });
+    const found = (lazy || []).slice();
+    for (const url of urls) found.push([url, "css", { alt: textFor(element) }]);
+    if (!found.length) return;
+    const g = pictureGroup(element, found);
+    for (const [raw, k, extra] of found) push(raw, k, Object.assign({}, extra, { g }));
   }
 
   function process(element) {
     if (!element || element.nodeType !== 1) return;
     const tag = element.tagName;
+    let lazy = null;
     switch (tag) {
       case "IMG":
         processImage(element);
@@ -328,13 +398,14 @@
         if (element.hasAttributes && element.hasAttributes()) {
           for (const name of LAZY_ATTRS) {
             if (element.hasAttribute(name)) {
-              processLazy(element, groupOf(element), textFor(element));
+              lazy = [];
+              processLazy(element, undefined, textFor(element), (raw, k, extra) => { if (raw) lazy.push([raw, k, extra]); });
               break;
             }
           }
         }
     }
-    processBackground(element);
+    processBackground(element, lazy);
     if (element.shadowRoot) scanTree(element.shadowRoot);
   }
 
@@ -397,8 +468,11 @@
     });
   }
 
+  let observedRoot = null;
   function observe() {
     const target = document.documentElement || document;
+    if (target === observedRoot) return;
+    observedRoot = target;
     const observer = new MutationObserver((mutations) => {
       for (const mutation of mutations) {
         if (mutation.type === "childList") {
@@ -416,18 +490,35 @@
   }
 
   // Natural sizes arrive when images load; durations when media metadata loads.
-  document.addEventListener("load", (event) => {
+  const onLoad = (event) => {
     const target = event.target;
     if (target && target.tagName === "IMG") processImage(target);
-  }, true);
-  document.addEventListener("loadedmetadata", (event) => {
+  };
+  const onMetadata = (event) => {
     const target = event.target;
     if (target && (target.tagName === "VIDEO" || target.tagName === "AUDIO")) processMediaElement(target);
-  }, true);
-  document.addEventListener("encrypted", (event) => {
+  };
+  const onEncrypted = (event) => {
     const target = event.target;
     if (target && target.tagName === "VIDEO") processMediaElement(target);
-  }, true);
+  };
+  // Adding the same listener again keeps one, so listening again is always safe.
+  function listen() {
+    document.addEventListener("load", onLoad, true);
+    document.addEventListener("loadedmetadata", onMetadata, true);
+    document.addEventListener("encrypted", onEncrypted, true);
+  }
+  listen();
+  // D-139: a page that calls document.open() erases these listeners and replaces the whole document; both come back and
+  // the new document is scanned, as the guard does.
+  try {
+    new MutationObserver(() => {
+      if (!document.documentElement) return;
+      listen();
+      observe();
+      scanTree(document.documentElement);
+    }).observe(document, { childList: true });
+  } catch (error) {}
 
   // Media the page fetched itself, including stream manifests.
   try {

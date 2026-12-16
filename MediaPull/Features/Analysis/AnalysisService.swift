@@ -128,7 +128,8 @@ final class AnalysisService {
             let models = Self.modelsFolder
             // The vector stores read their whole files when made (hundreds of MB for a large library): off the main actor.
             let (loaded, images, faces) = await Task.detached(priority: .utility) { () -> (Analyzer, VectorStore?, VectorStore?) in
-                let loaded = Analyzer(modelsFolder: models, audioProbe: probe, audioHash: hash)
+                // Self-tests stay on fast text recognition: the accurate model's first compile can outlast their waits.
+                let loaded = Analyzer(modelsFolder: models, audioProbe: probe, audioHash: hash, accurateText: !inMemory)
                 let images = loaded.imageText.map { VectorStore(folder: folder, name: "image-\($0.spec.id)", dimension: $0.dimension) }
                 let faces = loaded.faceEncoder.map {
                     VectorStore(folder: folder, name: "faces-\($0.spec.id)", dimension: $0.spec.dimension, excludeFromBackup: true)
@@ -379,12 +380,8 @@ final class AnalysisService {
         let onDisk = Set(paths)
         let gone = known.filter { path in
             guard !onDisk.contains(path), !editing.contains(path) else { return false }
-            if reachable.contains(where: { path.hasPrefix($0.path + "/") }) { return true }
-            if unreachable.contains(where: { path.hasPrefix($0.path + "/") }) { return false }
-            if holding.contains(where: { path.hasPrefix($0 + "/") }) { return false }
-            guard keep.contains(where: { path.hasPrefix($0 + "/") }) else { return true }
-            // On a drive, only when the drive mounted there is the one drive ever seen there (R-4305).
-            return Volumes.isGone(path, seen: volumes) { Volumes.uuid(of: URL(fileURLWithPath: $0)) }
+            return Volumes.analysisIsGone(path, reachable: reachable.map(\.path), unreachable: unreachable.map(\.path), holding: holding,
+                                          keep: keep, seen: volumes) { Volumes.uuid(of: URL(fileURLWithPath: $0)) }
         }
         return (work, Array(gone))
     }

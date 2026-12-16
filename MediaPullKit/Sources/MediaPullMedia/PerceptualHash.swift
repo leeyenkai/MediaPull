@@ -30,6 +30,7 @@ public struct ImageFingerprint: Codable, Hashable, Sendable {
             cells.append(Double(sum) / 3)
         }
         cells.sort()
+        // lint:allow unsafe-int a fixed percentile of a fixed grid
         let index = min(cells.count - 1, max(0, Int((Double(cells.count) * percentile).rounded(.up)) - 1))
         return cells[index]
     }

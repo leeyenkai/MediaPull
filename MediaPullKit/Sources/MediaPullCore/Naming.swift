@@ -150,6 +150,14 @@ public enum DateFormats {
 }
 
 public enum FileNaming {
+    /// `<name>_frame_MMmSS-mmms`, the stem of a frame saved at `seconds` from Edit/Frame; nil for a time no real video
+    /// reaches (a header can claim 2^63 seconds and the player's clock follows it; audit 2026-12-14-5, C5-1).
+    public static func frameStem(_ name: String, at seconds: Double) -> String? {
+        guard let seconds = SafeNumber.seconds(seconds) else { return nil }
+        let millis = Int((seconds * 1000).rounded()) // lint:allow unsafe-int bounded by SafeNumber.seconds above
+        return String(format: "%@_frame_%02dm%02d-%03ds", name, millis / 60000, millis / 1000 % 60, millis % 1000)
+    }
+
     static let forbidden = try? NSRegularExpression(pattern: #"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_UTC"#)
     public static let reservedFolders: Set<String> = ["media", "your_instagram_activity"]
 

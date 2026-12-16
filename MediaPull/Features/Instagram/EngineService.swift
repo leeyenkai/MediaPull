@@ -274,6 +274,15 @@ final class EngineService {
     /// Video files engines write; webm and mkv are converted when saved.
     static let videoExtensions: Set<String> = ["mp4", "mov", "m4v", "webm", "mkv"]
 
+    /// What an account folder holds and remembers, for a pull's known list: with the media ids it remembers but no longer
+    /// holds in their highlight form, so a media deleted on purpose stays out of every highlight (D-141, D-142).
+    /// A remembered post place (`igp:`) is sent unless a file the folder holds, known by its media id, has that place
+    /// (`InstagramIdentity.sendable`, D-148 (1)): a carousel's items move, so the media id says which item that file is.
+    nonisolated static func knownOfFolder(_ present: Set<String>, recorded: Set<String>) -> Set<String> {
+        present.filter { !$0.hasPrefix("igpost:") }.union(InstagramIdentity.sendable(recorded: recorded, present: present))
+            .union(InstagramIdentity.deletedHighlightKeys(recorded, present: present))
+    }
+
     // MARK: Drafts
 
     func draft(username: String, postURL: URL? = nil) -> PullDraft {
@@ -633,20 +642,29 @@ final class EngineService {
                 // A25-M1, A26-M1).
                 if run.libraryBefore == nil {
                     let findMissing = draft.findMissing || draft.continueFrom?.findMissing == true
-                    run.libraryBefore = findMissing ? place.index.identities : place.index.identities.union(place.record?.keys ?? [])
+                    // Find Missing goes by media ids only: a place can name another item after the owner changed the post,
+                    // and an item it hides would never be fetched; a file known only by its place is caught by its
+                    // checksum instead (audit 2026-12-16-13, I13-1).
+                    // A folder MediaPull does not remember is gone by media ids only too (D-149 (5), A14-2).
+                    run.libraryBefore = findMissing || place.record == nil ? place.index.identities.filter { !$0.hasPrefix("igp") }
+                        : Self.knownOfFolder(place.index.identities, recorded: place.record?.keys ?? [])
                 }
                 known = run.libraryBefore ?? []
             } else if let place {
                 let findMissing = draft.findMissing || draft.continueFrom?.findMissing == true
                 // Find Missing counts an item the library holds anywhere as present, so one moved out of the account folder
-                // (into an album, by an Organise sort) is not downloaded again (R-4209).
+                // (into an album, by an Organise sort) is not downloaded again (R-4209), nor as a highlight item (D-141).
                 let elsewhere = findMissing ? await app.store?.knownKeys(account: account) ?? [] : []
-                known = findMissing ? place.index.identities.union(elsewhere) : place.index.identities.union(place.record?.keys ?? [])
+                let present = place.index.identities.filter { !$0.hasPrefix("igp") }
+                known = findMissing ? present.union(elsewhere).union(InstagramIdentity.deletedHighlightKeys(elsewhere, present: present))
+                    : Self.knownOfFolder(place.index.identities, recorded: place.record?.keys ?? [])
             } else if exact, let folder = root?.url {
                 // Save As: what the chosen folder held when the job began (D-108); its own items go as retry ids, so a Retry
                 // or Resume never stops early at what it saved itself (as A20-M1).
                 if run.libraryBefore == nil {
-                    run.libraryBefore = await Task.detached(priority: .userInitiated) { AccountFolders.index(folder).identities }.value
+                    run.libraryBefore = await Task.detached(priority: .userInitiated) {
+                        AccountFolders.index(folder).identities.filter { !$0.hasPrefix("igp") }
+                    }.value
                 }
                 known = run.libraryBefore ?? []
             } else if draft.hashtag != nil, draft.incremental || resuming || run.retrying {
@@ -693,8 +711,10 @@ final class EngineService {
         if !scanOnly, !exact, app.preferences.savedPostsRemember,
            draft.content.contains(.saved) || (!isAccount && draft.postURL == nil && draft.hashtag == nil)
         {
-            let saved = await app.savedPostsMemory.all().filter { $0.account == account.lowercased() }
-                .reduce(into: Set<String>()) { $0.formUnion($1.keys) }
+            // Saved posts are always the signed-in person's, whichever account name or link a pull started from: every
+            // Saved posts folder's memory counts, so a post deleted from one is not fetched again by a pull under another
+            // name (audit 2026-12-14-4, D-138).
+            let saved = await app.savedPostsMemory.all().reduce(into: Set<String>()) { $0.formUnion($1.keys) }
             let savedFile = staging.appendingPathComponent("saved.json")
             if !saved.isEmpty {
                 do {
@@ -827,6 +847,8 @@ final class EngineService {
         }
         // A file reported twice (the same media in two listings) is saved once; the second report is that same file.
         var savedFromStaging: [String: URL] = [:]
+        // Which item each staged file was saved for: a different item reported at that path (D-136) is never taken as saved.
+        var stagedKeys: [String: String] = [:]
         let settings = app.saveSettings
         let pipeline = app.pipeline()
         var index = 0
@@ -903,7 +925,9 @@ final class EngineService {
                         job.failures.append((file.key, "The engine reported a file outside its working folder. It was left alone."))
                         continue
                     }
-                    if let saved = savedFromStaging[file.path.path], !FileManager.default.fileExists(atPath: file.path.path) {
+                    if let saved = savedFromStaging[file.path.path], stagedKeys[file.path.path] == file.key,
+                       !FileManager.default.fileExists(atPath: file.path.path)
+                    {
                         job.duplicates += 1
                         let repeated = EngineContext.from(meta: file.meta, key: file.key, subcategory: file.subcategory,
                                                           sourceURL: sourceURL)
@@ -1012,6 +1036,7 @@ final class EngineService {
                     case let .saved(url):
                         job.saved += 1
                         savedFromStaging[file.path.path] = url
+                        stagedKeys[file.path.path] = file.key
                         // A new folder gets its record with its first file, so a rename from then on is followed.
                         if place != nil, place?.record == nil { _ = await folderRecord() }
                         await remember(file.key, subcategory: context.subcategory)
@@ -1025,6 +1050,7 @@ final class EngineService {
                     case let .duplicate(url):
                         if firstTime { job.duplicates += 1 }
                         savedFromStaging[file.path.path] = url
+                        stagedKeys[file.path.path] = file.key
                         await remember(file.key, subcategory: context.subcategory)
                         if draft.postURL != nil || context.subcategory == "stories-tray", let user = context.username?.lowercased() {
                             await rememberPost(file.key, account: user, owner: context.ownerID ?? seenIDs[user])
@@ -1273,7 +1299,8 @@ final class EngineService {
             await adoptEarlierMemory(of: new, account: account)
             // What the folder holds now is remembered, so an item deleted from it later stays deleted, a folder an earlier
             // version made included (D-79, D-98, audit 15, C15-M1).
-            if !index.identities.isSubset(of: new.keys) { await app.accountFolders.addKeys(index.identities, to: new.id) }
+            let keys = index.identities.filter { !$0.hasPrefix("igpost:") }
+            if !keys.isSubset(of: new.keys) { await app.accountFolders.addKeys(keys, to: new.id) }
             record = await app.accountFolders.record(account: account, folder: folder)
         }
         return AccountPlace(folder: folder, index: index, record: record, sortsByType: byType)
@@ -1291,8 +1318,9 @@ final class EngineService {
         let key = AccountFolderStore.key(folder.path)
         var record = await app.accountFolders.all().first { $0.account == account.lowercased() && AccountFolderStore.key($0.path) == key }
         // As an Update: what the remembered folder holds now is remembered, so a file deleted later stays deleted (A25-m2).
-        if let found = record, !index.identities.isSubset(of: found.keys) {
-            await app.accountFolders.addKeys(index.identities, to: found.id)
+        let keys = index.identities.filter { !$0.hasPrefix("igpost:") }
+        if let found = record, !keys.isSubset(of: found.keys) {
+            await app.accountFolders.addKeys(keys, to: found.id)
             record = await app.accountFolders.record(account: account, folder: folder)
         }
         return AccountPlace(folder: folder, index: index, record: record, sortsByType: byType)
@@ -1987,7 +2015,7 @@ final class EngineService {
             var fatal: String?
             var blocked: String?
             // A file reported twice (gallery-dl finds it already there) was saved by the first report (A2-m1).
-            var savedFromStaging: [String: URL] = [:]
+            var savedFromStaging: [String: URL] = [:], stagedKeys: [String: String] = [:]
             do {
                 for try await event in bridge.run(request, workingDirectory: staging) {
                     if Task.isCancelled { break }
@@ -1997,17 +2025,23 @@ final class EngineService {
                     case .item:
                         job.found += 1
                     case let .file(file) where file.isInside(staging):
-                        if let saved = savedFromStaging[file.path.path], !FileManager.default.fileExists(atPath: file.path.path) {
+                        // The same item reported twice only: another item at a staged path a file of its own (D-152 (1)).
+                        if let saved = savedFromStaging[file.path.path], stagedKeys[file.path.path] == file.key,
+                           !FileManager.default.fileExists(atPath: file.path.path)
+                        {
                             job.duplicates += 1
                             if !exact { await self.app.store?.recordArchive(key: file.key, account: account, path: saved.path, sha256: "") }
                             continue
                         }
                         index += 1
                         let ext = file.path.pathExtension.lowercased()
+                        // The engine's name, not the staged one with its number (D-152 (1), B17-2).
+                        let shownName = file.meta["filename"]?.string.map { "\($0).\(file.path.pathExtension)" }
+                            ?? file.path.lastPathComponent
                         if MediaFormat.fromExtension(ext) == nil, !Self.videoExtensions.contains(ext) {
                             // Archives, documents and other attachments: MediaPull keeps images and videos only.
                             job.skipped += 1
-                            if job.notes.count < 30 { job.notes.append("Skipped \(file.path.lastPathComponent): not an image or video") }
+                            if job.notes.count < 30 { job.notes.append("Skipped \(shownName): not an image or video") }
                             try? FileManager.default.removeItem(at: file.path)
                             continue
                         }
@@ -2032,7 +2066,7 @@ final class EngineService {
                         // Save As: straight into the chosen folder, or its user's folder inside it (D-108).
                         let target = exact ? root.exactTarget(source: subject, site: context.category.nonEmpty ?? category)
                             : SaveTarget(folder: root.url, layout: root.layout, autoSubfolders: true, collectionPath: path)
-                        job.currentItem = file.path.lastPathComponent
+                        job.currentItem = shownName
                         let (outcome, note) = await pipeline.saveStaged(file.path, item: input.makeItem(discoveryIndex: index),
                                                                         target: target, settings: settings, index: index)
                         try? FileManager.default.removeItem(at: file.path)
@@ -2041,12 +2075,14 @@ final class EngineService {
                             job.saved += 1
                             handled.keys.insert(file.key)
                             savedFromStaging[file.path.path] = saved
+                            stagedKeys[file.path.path] = file.key
                             // Save As keeps no memory: what the chosen folder holds is read from it (D-108).
                             if !exact { await self.app.store?.recordArchive(key: file.key, account: account, path: saved.path, sha256: "") }
                         case let .duplicate(saved):
                             job.duplicates += 1
                             handled.keys.insert(file.key)
                             savedFromStaging[file.path.path] = saved
+                            stagedKeys[file.path.path] = file.key
                             // Save As keeps no memory: what the chosen folder holds is read from it (D-108).
                             if !exact { await self.app.store?.recordArchive(key: file.key, account: account, path: saved.path, sha256: "") }
                         case let .skipped(reason):

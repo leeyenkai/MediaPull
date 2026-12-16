@@ -72,8 +72,9 @@ struct EditTimelineView: View {
 
     static func clock(_ seconds: Double) -> String {
         guard seconds.isFinite else { return "0:00" }
-        let whole = Int(seconds)
-        let tenths = Int((seconds - Double(whole)) * 10)
+        let bounded = min(max(seconds, 0), SafeNumber.maxSeconds * 16)
+        let whole = SafeNumber.int(bounded) ?? 0
+        let tenths = SafeNumber.int((bounded - Double(whole)) * 10, in: 0 ... 9) ?? 0
         return String(format: "%d:%02d.%d", whole / 60, whole % 60, tenths)
     }
 }

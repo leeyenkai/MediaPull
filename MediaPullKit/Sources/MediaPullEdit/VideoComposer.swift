@@ -3,6 +3,7 @@ import CoreImage
 import CryptoKit
 import Foundation
 import MediaPullCore
+import MediaPullMedia
 
 /// Video edits (R-4609, D-130): the recipe's cuts and speed as a composition, and its picture (geometry, adjustments,
 /// look, frame, layers, fades) as a Core Image handler on every frame. The same build plays on the canvas and is exported.
@@ -238,29 +239,6 @@ public enum VideoComposer {
                      lossless: false, speed: speed)
     }
 
-    /// The original's metadata to keep, with what `metadata` leaves out of an MP4: the capture date of the movie header and
-    /// a location in user data (as Android phones write it), so an edited copy keeps its date (audit 2026-11-21-3, C3-6).
-    static func keptMetadata(_ asset: AVURLAsset) async -> [AVMetadataItem] {
-        var kept = (try? await asset.load(.metadata)) ?? []
-        let identifiers = Set(kept.compactMap(\.identifier))
-        if let formats = try? await asset.load(.availableMetadataFormats), formats.contains(.quickTimeUserData) {
-            let userData = (try? await asset.loadMetadata(for: .quickTimeUserData)) ?? []
-            kept += userData.filter { item in
-                guard let identifier = item.identifier, !identifiers.contains(identifier) else { return false }
-                return identifier == .quickTimeUserDataLocationISO6709
-            }
-        }
-        if !kept.contains(where: { $0.commonKey == .commonKeyCreationDate }), let date = try? await asset.load(.creationDate),
-           let value = try? await date.load(.value)
-        {
-            let item = AVMutableMetadataItem()
-            item.identifier = .commonIdentifierCreationDate
-            item.value = value
-            kept.append(item)
-        }
-        return kept
-    }
-
     /// Where a track has media: its time range without the empty edits a file stores a late start as (a track's own
     /// `timeRange` counts them; audit 2026-11-21-8, C8-1, C8-2).
     static func mediaRange(of track: AVAssetTrack) async -> CMTimeRange {
@@ -321,7 +299,7 @@ public enum VideoComposer {
             throw Failure.notWritten("no exporter for this video")
         }
         // The original's metadata (date, location, camera) is kept, as for photos; the location only when asked.
-        let kept = await keptMetadata(AVURLAsset(url: source))
+        let kept = await VideoTools.keptMetadata(AVURLAsset(url: source))
         session.metadata = recipe.export.keepLocation ? kept : kept.filter { item in
             let identifier = item.identifier?.rawValue.lowercased() ?? ""
             return !identifier.contains("location") && !identifier.contains("iso6709") && !identifier.contains("%a9xyz")

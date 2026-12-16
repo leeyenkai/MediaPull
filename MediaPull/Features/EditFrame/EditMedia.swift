@@ -9,8 +9,8 @@ import MediaPullNet
 /// Video and audio in Edit/Frame (R-4609, R-4610): the timeline, playing, frame grabs and export.
 extension EditModel {
     nonisolated static func duration(of url: URL) async -> Double {
-        let seconds = (try? await AVURLAsset(url: url).load(.duration).seconds) ?? 0
-        return seconds.isFinite ? max(0, seconds) : 0
+        // A header's length is believed only up to SafeNumber.maxSeconds (D-137).
+        return SafeNumber.seconds((try? await AVURLAsset(url: url).load(.duration).seconds) ?? 0) ?? 0
     }
 
     var timeline: EditTimeline { recipe?.timeline ?? EditTimeline() }
@@ -168,15 +168,16 @@ extension EditModel {
     func saveFrame() {
         guard let current, kind == .video else { return }
         let at = player.time
+        guard let stem = FileNaming.frameStem(current.deletingPathExtension().lastPathComponent, at: at) else {
+            message = "That frame could not be read."
+            return
+        }
         let folder = exportFolder ?? current.deletingLastPathComponent()
         Task { [weak self] in
             guard let frame = await VideoComposer.frame(current, at: at) else {
                 self?.message = "That frame could not be read."
                 return
             }
-            let minutes = Int(at) / 60, rest = at - Double(minutes * 60)
-            let stem = String(format: "%@_frame_%02dm%02d-%03ds", current.deletingPathExtension().lastPathComponent, minutes,
-                              Int(rest), Int((rest - Double(Int(rest))) * 1000))
             // Within the name budget, however long the video's name.
             let name = FileNaming.fileName(stem: stem, ext: "png")
             do {

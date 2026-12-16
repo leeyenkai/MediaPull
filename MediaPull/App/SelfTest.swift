@@ -177,6 +177,7 @@ final class SelfTestRunner {
         if CommandLine.arguments.contains("--selftest-update") {
             await exerciseReplace(library: library)
             await exerciseNotes(out: out)
+            await exercisePasteGuard()
             await exerciseUpdate(library: library, out: out)
             quit()
             return
@@ -1045,6 +1046,13 @@ final class SelfTestRunner {
         note("save-as: \(failures.isEmpty ? "PASS" : "FAIL \(failures.count): \(failures.joined(separator: "; "))")")
     }
 
+    /// The browser pane refuses pastes of files and pictures natively (R-508, D-136), so a page that took the injected guard's
+    /// listeners away with `document.open()` still never receives one. Uses a private pasteboard, never the person's.
+    private func exercisePasteGuard() async {
+        let (pass, detail) = await ReadOnlyWebView.checkPasteGuard()
+        note("paste: \(pass ? "PASS" : "FAIL") \(detail)")
+    }
+
     /// The scratchpad (D-109): notes added, edited and deleted are written to their file and read back by a new store; a file
     /// that cannot be read is set aside, never written over.
     private func exerciseNotes(out: URL) async {
@@ -1404,7 +1412,8 @@ final class SelfTestRunner {
         pane.folder = pane.root
         await waitUntil(timeout: 30) { !pane.loading && !pane.filtering && pane.entries.count >= 5 }
         app.analysis.schedule(after: .milliseconds(100))
-        await waitUntil(timeout: 120) {
+        // Analysis loads its models first; on a busy Mac right after a build that alone can take minutes.
+        await waitUntil(timeout: 300) {
             pane.entries.first { $0.name == "song.m4a" }?.facts?.audio?.title != nil
         }
         let song = pane.entries.first { $0.name == "song.m4a" }
@@ -1462,7 +1471,8 @@ final class SelfTestRunner {
         organise.open(folder)
         await waitUntil(timeout: 60) { !pane.loading && !pane.filtering && pane.entries.count == 2 }
         app.analysis.schedule(after: .milliseconds(100))
-        await waitUntil(timeout: 120) { pane.entries.allSatisfy { $0.record != nil } }
+        // As in the formats step: model loading alone can take minutes on a busy Mac.
+        await waitUntil(timeout: 300) { pane.entries.allSatisfy { $0.record != nil } }
         func entry(_ name: String) -> MediaEntry? { pane.entries.first { $0.name == name } }
         // As the panes give them (a temporary folder is under /var, which is /private/var), as the person chooses them.
         let heic = entry("IMG_1.HEIC")?.url ?? made

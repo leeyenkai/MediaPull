@@ -37,6 +37,11 @@ public struct MediaEntry: Sendable, Hashable {
         url.lastPathComponent
     }
 
+    /// The time zone `date` was written in, when it says (D-140).
+    public var dateZone: TimeZone? {
+        MediaDates.effectiveZone(facts: record?.facts)
+    }
+
     public var date: Date {
         MediaDates.effective(facts: record?.facts, source: source, created: created, modified: modified)
     }

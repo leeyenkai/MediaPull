@@ -74,7 +74,11 @@ public final class SavePipeline: Sendable {
     public let workDirectory: URL
     public let engine: (any EngineFetching)?
 
+    /// Measures a page item's versions before it is saved (D-146).
+    let prober: MediaProber
+
     public init(gate: NetworkGate, converter: MediaConverter, index: FingerprintIndex, workDirectory: URL, engine: (any EngineFetching)?) {
+        self.prober = MediaProber(gate: gate)
         self.gate = gate
         self.converter = converter
         self.index = index
@@ -124,11 +128,59 @@ public final class SavePipeline: Sendable {
         return outcomes
     }
 
+    /// A page item's versions not measured yet, probed before choosing which to save, as the grid does for items on screen,
+    /// so the largest measured version is saved, not a guess (D-146). The six checked are those that could be the largest:
+    /// sizes unknown first (guesses included), then listed widths from the widest down (D-148, A12-1). Returns the item
+    /// with what was learnt, and the versions whose check failed for a while: they are not known to be smaller (D-148).
+    func measured(_ item: MediaItem, context: SaveContext) async -> (item: MediaItem, busy: Set<String>) {
+        guard case .web = item.source, [.image, .animatedImage, .video].contains(item.kind),
+              item.variants.count(where: { !$0.hasFailed }) > 1 else { return (item, []) }
+        let unmeasured = item.variants.filter { variant in
+            variant.pixelSize == nil && !variant.hasFailed && !variant.requiresEngine && variant.origin != .engineThumbnail
+                && ["http", "https"].contains(variant.url.scheme?.lowercased() ?? "")
+        }.sorted { ($0.declaredWidth ?? .max) > ($1.declaredWidth ?? .max) }.prefix(6)
+        guard !unmeasured.isEmpty else { return (item, []) }
+        let results = await withTaskGroup(of: (String, ProbeResult).self) { group in
+            for variant in unmeasured {
+                let headers = request(for: variant, item: item, context: context).context
+                group.addTask { (variant.id, await self.prober.probe(variant, context: headers)) }
+            }
+            return await group.reduce(into: [(String, ProbeResult)]()) { $0.append($1) }
+        }
+        var item = item, busy = Set<String>()
+        for (id, result) in results {
+            if result.temporary, let variant = item.variants.first(where: { $0.id == id }), !Self.givesWay(variant) {
+                busy.insert(id)
+            }
+            item.apply(result, to: id)
+        }
+        return (item, busy)
+    }
+
+    /// A version that failed for a while and could be larger than the file about to be saved (its size unknown, or wider):
+    /// then the item waits for a retry rather than saving the smaller file as done (D-148, one rule replacing D-137 (3) to
+    /// D-147 (1) on this question).
+    static func largerBusy(_ busy: Set<String>, in item: MediaItem, saving variant: MediaVariant, size: PixelSize?) -> Bool {
+        for id in busy where id != variant.id {
+            guard let other = item.variants.first(where: { $0.id == id }) else { continue }
+            guard let size else { return true }
+            if item.kind == .video {
+                guard let pixels = other.pixelSize?.pixels, pixels <= size.pixels else { return true }
+            } else {
+                guard let width = other.pixelSize?.width ?? (other.sizeIsGuessed ? nil : other.declaredWidth), width <= size.width
+                else { return true }
+            }
+        }
+        return false
+    }
+
     @concurrent
     func saveOne(_ item: MediaItem, index: Int, target: SaveTarget, settings: SaveSettings, context: SaveContext, saveDate: Date,
                  events: @escaping @Sendable (SaveEvent) -> Void) async -> SaveOutcome
     {
         events(.started(itemID: item.id))
+        let (item, checkedBusy) = await measured(item, context: context)
+        var busy = checkedBusy
         let job = workDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try? FileManager.default.createDirectory(at: job, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: job) }
@@ -142,28 +194,61 @@ public final class SavePipeline: Sendable {
             return finish(.failed(item.variants.contains(where: \.requiresEngine) ? SaveFailure.needsEngine.localizedDescription
                 : "No downloadable version was found."))
         }
-        let knownBest = item.variants.filter { !$0.isDerived && $0.origin != .engineThumbnail }.compactMap(\.pixelSize)
-            .max { $0.pixels < $1.pixels }
+        // The widest raster version the page lists, measured or by its listed width: a guessed version that downloads
+        // narrower is held and the next listed version decides (D-145 (2) below); a listed width is a promise, not a size
+        // (audit 2026-12-15-8, A8-1, A8-4).
+        let knownWidth = item.variants.filter { $0.origin != .engineThumbnail && !$0.hasFailed && $0.format != .svg }
+            .compactMap { $0.pixelSize?.width ?? ($0.sizeIsGuessed ? nil : $0.declaredWidth) }.max()
+        // A listed picture of unknown size (one chosen from an x-descriptor srcset or a <picture>) may be the larger: the
+        // guess is held for it too (audit 2026-12-15-8, B8-1).
+        let unknownListed = item.variants.contains(where: \.sizeIsUnknown)
         var lastError: Error = SaveFailure.allVariantsFailed("No downloadable version was found.")
-        var undecodable: (file: URL, source: URL?, modified: Date?)?
+        var undecodable: (file: URL, source: URL?, modified: Date?, variant: MediaVariant)?
+        var inHand = false
+        var held: (file: URL, source: URL?, modified: Date?, pixels: Int, width: Int, variant: MediaVariant)?
         let workDirectory = job.appendingPathComponent("convert", isDirectory: true)
         for variant in attempts {
             if Task.isCancelled { return finish(.failed("Cancelled.")) }
             do {
-                let (file, source, modified) = try await acquire(variant, item: item, context: context, job: job) { fraction in
+                var (file, source, modified) = try await acquire(variant, item: item, context: context, job: job) { fraction in
                     events(.progress(itemID: item.id, fraction: fraction))
                 }
-                if variant.isDerived, let knownBest, let analysis = ImageConversion.analyze(file),
-                   analysis.width * analysis.height < knownBest.pixels
-                {
-                    continue
+                // Downloaded after all: its own file says how large it is (B13-1).
+                busy.remove(variant.id)
+                inHand = true
+                // One rule for guesses (D-145): a guess narrower than a listed width, or while a listed picture's size is
+                // unknown, is held; further guesses fold into it (the larger kept); the next listed version decides.
+                let analysis = variant.format == .svg ? nil : ImageConversion.analyze(file)
+                // A listed picture whose size nothing told is saved as a guess is: held when narrower (D-153 (1)).
+                let guessed = (variant.sizeIsGuessed || variant.sizeIsUnknown) && variant.pixelSize == nil
+                if guessed, let analysis {
+                    let pixels = analysis.width * analysis.height
+                    if let guess = held {
+                        if pixels > guess.pixels { held = (file, source, modified, pixels, analysis.width, variant) }
+                        continue
+                    }
+                    if unknownListed || knownWidth.map({ analysis.width < $0 }) == true {
+                        held = (file, source, modified, pixels, analysis.width, variant)
+                        continue
+                    }
                 }
+                var saving = variant
+                var size = analysis.map { PixelSize(width: $0.width, height: $0.height) } ?? variant.pixelSize
+                if !guessed || analysis == nil, let guess = held {
+                    held = nil
+                    if (analysis.map { $0.width * $0.height } ?? 0) <= guess.pixels {
+                        (file, source, modified) = (guess.file, guess.source, guess.modified)
+                        saving = guess.variant
+                        size = PixelSize(width: guess.width, height: guess.pixels / max(guess.width, 1))
+                    }
+                }
+                if Self.largerBusy(busy, in: item, saving: saving, size: size) { return finish(.failed(Self.busyMessage)) }
                 let conversion: ConversionResult
                 do {
                     conversion = try await converter.convert(file, policy: settings.conversion, layout: target.layout,
                                                              workDirectory: workDirectory)
                 } catch let issue as ConversionIssue {
-                    if case .cannotDecode = issue, undecodable == nil { undecodable = (file, source, modified) }
+                    if case .cannotDecode = issue, undecodable == nil { undecodable = (file, source, modified, saving) }
                     lastError = issue
                     continue
                 }
@@ -174,9 +259,38 @@ public final class SavePipeline: Sendable {
             } catch {
                 if error as? GateError == .cancelled || error is CancellationError { return finish(.failed("Cancelled.")) }
                 lastError = error
+                // A version that failed for a while only (cut short, a limit, a server error, a lost connection) may be the
+                // largest: it is remembered, and the file finally chosen is saved only if none of these could be larger
+                // (`largerBusy`, D-148); a smaller one saved instead would pass as done, and Retry Failed would never fetch it
+                // (D-137). Gone files, and versions that `givesWay`, are passed by.
+                if !Self.givesWay(variant), Self.isTemporary(error) {
+                    busy.insert(variant.id)
+                } else if case let .http(status) = error as? GateError, status == 404 || status == 410 {
+                    // Gone for good after a busy check: it no longer holds the item (audit 2026-12-16-15, A15-3). Only
+                    // then: a refusal (401, 403) or a page in its place says nothing of whether it is there (round 16, S16-3).
+                    busy.remove(variant.id)
+                }
             }
         }
-        // Nothing converted cleanly: keep a video in its original codec rather than lose it.
+        // A guess held for a larger version that never came is the version to save, unless a busy one could be larger.
+        if let held, Self.largerBusy(busy, in: item, saving: held.variant, size: PixelSize(width: held.width,
+                                                                                         height: held.pixels / max(held.width, 1)))
+        {
+            return finish(.failed(Self.busyMessage))
+        }
+        if let held, let conversion = try? await converter.convert(held.file, policy: settings.conversion, layout: target.layout,
+                                                                   workDirectory: workDirectory)
+        {
+            let (outcome, note) = await finalize(conversion, item: item, sourceURL: held.source, lastModified: held.modified,
+                                                 target: target, settings: settings, index: index, saveDate: saveDate,
+                                                 nameOverride: context.nameOverrides[item.id])
+            return finish(outcome, note)
+        }
+        // Nothing converted cleanly: keep a video in its original codec rather than lose it, unless a busy version could be
+        // larger (S13-3).
+        if let undecodable, Self.largerBusy(busy, in: item, saving: undecodable.variant, size: undecodable.variant.pixelSize) {
+            return finish(.failed(Self.busyMessage))
+        }
         if let undecodable {
             var policy = settings.conversion
             policy.video = .keepOriginal
@@ -190,21 +304,49 @@ public final class SavePipeline: Sendable {
                 return finish(outcome, note)
             }
         }
+        // The site's own reason when nothing was in hand to save instead (B13-2).
+        if !busy.isEmpty, inHand { return finish(.failed(Self.busyMessage)) }
         if let issue = lastError as? ConversionIssue, issue.isSkip { return finish(.skipped(issue.localizedDescription)) }
         return finish(.failed(lastError.localizedDescription))
+    }
+
+    static let busyMessage = "A larger version could not be fetched just now, so a smaller one was not saved instead. Try again later."
+
+    /// Whether a version that fails for a while (its check or its download) is passed by without holding its item back:
+    /// only one not measured and not shown that a CDN rule made up, or a meta tag or a fetch named, which may be another
+    /// picture or a thumbnail. A link (a lightbox's full size), anything shown or measured may be the largest (D-148).
+    static func givesWay(_ variant: MediaVariant) -> Bool {
+        variant.pixelSize == nil && variant.seenAs.isSubset(of: [.cdnRewrite, .meta, .network])
     }
 
     /// The formats the Archive layout's metadata files describe (SPEC R-1502).
     static let archiveFormats: Set<MediaFormat> = [.jpeg, .png, .gif, .mp4, .mov]
 
-    /// Saves a file an engine already downloaded (Instagram pulls, SPEC R-1106).
+    /// Whether a download failed for a while only, so trying again later can succeed (D-137).
+    static func isTemporary(_ error: Error) -> Bool {
+        switch error as? GateError {
+        case .truncated?: return true
+        case let .http(status)?: return status == 408 || status == 429 || (500 ..< 600).contains(status)
+        default: break
+        }
+        guard let url = error as? URLError else { return false }
+        // A host that refuses connections is gone, not busy (audit 2026-12-16-12, B12-1).
+        return [.timedOut, .networkConnectionLost, .notConnectedToInternet].contains(url.code)
+    }
+
+    /// Saves a file an engine already downloaded (Instagram pulls, SPEC R-1106). The staged file is gone afterwards, whatever
+    /// the outcome: a converted, duplicate or failed video's original would otherwise wait in staging until its whole job
+    /// ends, gigabytes at a time in a playlist (D-135).
     @concurrent
     public func saveStaged(_ file: URL, item: MediaItem, target: SaveTarget, settings: SaveSettings, index: Int,
                            nameOverride: String? = nil) async -> (SaveOutcome, String?)
     {
         let job = workDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try? FileManager.default.createDirectory(at: job, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: job) }
+        defer {
+            try? FileManager.default.removeItem(at: job)
+            try? FileManager.default.removeItem(at: file)
+        }
         let workDirectory = job.appendingPathComponent("convert", isDirectory: true)
         var conversion: ConversionResult
         do {
@@ -390,7 +532,7 @@ public final class SavePipeline: Sendable {
         // Metadata files belong to the archive's formats only (R-1502); a WebM or audio file chosen by hand goes without one.
         let writesSidecar = target.layout == .archive && Self.archiveFormats.contains(info.format)
         // An existing account folder is searched whole in either layout (D-78): its files may sit in any subfolder.
-        let (scope, scopeIsAccount) = Self.duplicateScope(of: folder, target: target)
+        let (scope, scopeIsAccount) = Self.duplicateScope(of: folder, target: target, item: item)
         func existingCopy() async -> (SaveOutcome, String?)? {
             guard let existing = await self.index.duplicate(sha256: sha, size: size, in: scope, recursive: scopeIsAccount)
             else { return nil }
@@ -464,7 +606,12 @@ public final class SavePipeline: Sendable {
 
     /// Where a save into `folder` looks for a copy it already has: an account or site folder is searched whole, in
     /// either layout (D-78), any other folder by itself. The app asks the same before downloading (audit 5, B5-m2).
-    public static func duplicateScope(of folder: URL, target: SaveTarget) -> (folder: URL, recursive: Bool) {
+    public static func duplicateScope(of folder: URL, target: SaveTarget, item: MediaItem? = nil) -> (folder: URL, recursive: Bool) {
+        // D-135: a highlight's item belongs in its highlight's folder even when the story it came from is saved elsewhere
+        // in the account folder, so only that folder is searched.
+        if target.autoSubfolders, case let .engine(context)? = item?.source, context.isInstagram, context.instagramSection == "highlights" {
+            return (folder, false)
+        }
         if target.searchesWholeFolder {
             // Save As: the chosen folder (or the entry's folder inside it) and everything below it.
             return (target.autoSubfolders ? accountFolder(folder, target: target) : target.folder, true)
@@ -475,7 +622,8 @@ public final class SavePipeline: Sendable {
 
     /// Whether a file saved earlier at `saved` is a copy a save of `item` would find (and so need not download again).
     public static func wouldFind(_ saved: URL, item: MediaItem, target: SaveTarget, settings: SaveSettings) -> Bool {
-        let (scope, recursive) = duplicateScope(of: ArchivePlanner.folder(for: item, target: target, settings: settings), target: target)
+        let (scope, recursive) = duplicateScope(of: ArchivePlanner.folder(for: item, target: target, settings: settings), target: target,
+                                                item: item)
         let top = scope.standardizedFileURL.path, parent = saved.deletingLastPathComponent().standardizedFileURL.path
         let key = { (path: String) in path.precomposedStringWithCanonicalMapping.lowercased() }
         return recursive ? key(parent + "/").hasPrefix(key(top + "/")) : key(parent) == key(top)

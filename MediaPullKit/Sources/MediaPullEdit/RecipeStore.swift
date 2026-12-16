@@ -69,7 +69,23 @@ public actor RecipeStore {
 
     /// Whether the recipe's file is still where it says: there, and the same file.
     private static func inPlace(_ recipe: EditRecipe) -> Bool {
-        FileManager.default.fileExists(atPath: recipe.source.path) && belongs(recipe, to: recipe.source.path)
+        let url = URL(fileURLWithPath: recipe.source.path)
+        // Spelled as on disk too: a volume that ignores case finds `beach.jpg` at `Beach.jpg` after a rename in the Finder,
+        // of the file or of a folder it is in, and the recipe must follow the new name (D-138; audit 2026-12-14-5, X2).
+        guard FileManager.default.fileExists(atPath: recipe.source.path), spelledAsOnDisk(url) else { return false }
+        return belongs(recipe, to: recipe.source.path)
+    }
+
+    /// Whether every name in the path, up to its volume, is spelled as on disk.
+    static func spelledAsOnDisk(_ url: URL) -> Bool {
+        var current = url
+        while current.pathComponents.count > 1 {
+            guard let values = try? current.resourceValues(forKeys: [.nameKey, .isVolumeKey]) else { return true }
+            if values.isVolume == true { return true }
+            if let name = values.name, name != current.lastPathComponent { return false }
+            current = current.deletingLastPathComponent()
+        }
+        return true
     }
 
     /// Where a recipe not in place leads, and when that was looked up: a reference is resolved again only after a few

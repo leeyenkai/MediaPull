@@ -53,7 +53,11 @@ public enum MediaFactsReader {
         {
             facts.screenCaptureMarker = true
         }
-        if let (text, offset) = takenDate(exif) { facts.captureDate = exifDate(text, offset: offset) }
+        if let (text, offset) = takenDate(exif), let date = exifDate(text, offset: offset) {
+            facts.captureDate = date
+            // The camera's clock: its offset tag, or the Mac's zone the date was read in when it records none (D-140).
+            facts.captureOffset = normalizedOffset(offset).flatMap(MetadataEdit.offsetSeconds) ?? TimeZone.current.secondsFromGMT(for: date)
+        }
         if let gps = props[kCGImagePropertyGPSDictionary] as? [CFString: Any],
            let lat = gps[kCGImagePropertyGPSLatitude] as? Double, let lon = gps[kCGImagePropertyGPSLongitude] as? Double,
            lat != 0 || lon != 0
@@ -118,6 +122,14 @@ public enum MediaFactsReader {
         }
     }
 
+    /// The offset at the end of an ISO 8601 date (`+0900`, `+09:00`, `Z`), in seconds.
+    static func trailingOffset(_ text: String) -> Int? {
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        if trimmed.hasSuffix("Z") { return 0 }
+        guard let range = trimmed.range(of: #"[+-]\d{2}:?\d{2}$"#, options: .regularExpression) else { return nil }
+        return normalizedOffset(String(trimmed[range])).flatMap(MetadataEdit.offsetSeconds)
+    }
+
     static func exifDate(_ text: String, offset: String?) -> Date? {
         if let offset = normalizedOffset(offset), let date = withOffset.date(from: text + offset) {
             return date
@@ -131,7 +143,7 @@ public enum MediaFactsReader {
         var facts = MediaFacts()
         let asset = AVURLAsset(url: url)
         var tags = AudioTags()
-        if let seconds = try? await CMTimeGetSeconds(asset.load(.duration)), seconds.isFinite, seconds > 0 { facts.duration = seconds }
+        if let seconds = SafeNumber.seconds(try? await CMTimeGetSeconds(asset.load(.duration))), seconds > 0 { facts.duration = seconds }
         let items = ((try? await asset.load(.commonMetadata)) ?? []) + ((try? await asset.load(.metadata)) ?? [])
         for item in items {
             let text = try? await item.load(.stringValue)
@@ -160,13 +172,16 @@ public enum MediaFactsReader {
             }
         }
         if let track = try? await asset.loadTracks(withMediaType: .audio).first {
-            if let rate = try? await track.load(.estimatedDataRate), rate > 0 { tags.bitrate = Int(rate) }
+            // A header can claim any rate (D-137).
+            if let rate = try? await track.load(.estimatedDataRate), rate > 0 {
+                tags.bitrate = SafeNumber.int(Double(rate), in: 0 ... 1_000_000_000)
+            }
             if let description = try? await track.load(.formatDescriptions).first {
                 tags.codec = Self.codecName(CMFormatDescriptionGetMediaSubType(description))
             }
         }
         if facts.duration == nil || tags.codec == nil, let probed = await probe?(url) {
-            facts.duration = facts.duration ?? probed.duration
+            facts.duration = facts.duration ?? SafeNumber.seconds(probed.duration)
             tags = Self.merged(tags, probed.tags)
         }
         facts.audio = tags
@@ -228,6 +243,12 @@ public enum MediaFactsReader {
             for item in metadata {
                 guard let id = item.identifier else { continue }
                 switch id {
+                case .quickTimeMetadataCreationDate:
+                    // Written as text with where it was taken ("2024-05-01T07:30:00+0900"); the common creation date above
+                    // is a date only. A "Z" here is often the movie header's UTC time, not the camera's clock (D-140).
+                    if let text = try? await item.load(.stringValue), !text.hasSuffix("Z") {
+                        facts.captureOffset = Self.trailingOffset(text)
+                    }
                 case .quickTimeMetadataLocationISO6709, .commonIdentifierLocation:
                     if let text = try? await item.load(.stringValue), let (lat, lon) = parseISO6709(text) {
                         facts.latitude = lat

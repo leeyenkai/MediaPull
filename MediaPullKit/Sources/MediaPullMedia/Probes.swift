@@ -245,11 +245,16 @@ public struct LocalVideoInfo: Sendable {
         let asset = AVURLAsset(url: url)
         var info = LocalVideoInfo()
         // An indefinite or invalid length is NaN, which a metadata file cannot hold: no length is better.
-        info.duration = (try? await asset.load(.duration)).map(CMTimeGetSeconds).flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        info.duration = (try? await asset.load(.duration)).map(CMTimeGetSeconds).flatMap(SafeNumber.seconds).flatMap { $0 > 0 ? $0 : nil }
         if let track = try? await asset.loadTracks(withMediaType: .video).first {
             if let natural = try? await track.load(.naturalSize), let transform = try? await track.load(.preferredTransform) {
                 let rect = CGRect(origin: .zero, size: natural).applying(transform)
-                info.size = PixelSize(width: Int(abs(rect.width).rounded()), height: Int(abs(rect.height).rounded()))
+                // A track's transform comes from the file and can scale to anything (D-136).
+                if let width = SafeNumber.int(abs(rect.width).rounded(), in: 0 ... 1_000_000),
+                   let height = SafeNumber.int(abs(rect.height).rounded(), in: 0 ... 1_000_000)
+                {
+                    info.size = PixelSize(width: width, height: height)
+                }
             }
             if let descriptions = try? await track.load(.formatDescriptions), let first = descriptions.first {
                 let subtype = CMFormatDescriptionGetMediaSubType(first)

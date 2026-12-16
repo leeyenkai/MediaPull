@@ -1,8 +1,10 @@
 import Foundation
 
-/// Which Instagram item a file in a folder is, in the forms the bridge knows (D-79): `ig:<media_id>` (the engine's own key)
-/// and, for a post's file, `igp:<post_id>:<num>`. A file is recognised from its name when MediaPull named it, and from its
-/// metadata file otherwise, so a folder MediaPull has no record of is still understood.
+/// Which Instagram item a file in a folder is, in the forms the bridge knows (D-79): `ig:<media_id>` (the engine's own key),
+/// `igh:<highlight>:<media_id>` for a highlight's file (D-135) and, for a post's file, `igp:<post_id>:<num>`, held back as
+/// `igpost:<post_id>:<num>` when the file also has a media id (D-148; never sent, see `sendable`). A file is recognised
+/// from its name when MediaPull named it, and from its metadata file otherwise, so a folder MediaPull has no record of is
+/// still understood.
 public enum InstagramIdentity {
     /// The identities of one file. `metadata` is its metadata file, when there is one and the name did not say enough.
     public static func identities(fileName: String, metadata: [String: Any]? = nil) -> Set<String> {
@@ -16,11 +18,74 @@ public enum InstagramIdentity {
             }
         }
         if let metadata, (metadata["category"] as? String) == "instagram" {
-            if let media = string(metadata["media_id"]) { out.insert("ig:\(media)") }
+            let media = string(metadata["media_id"])
+            if let media { out.insert("ig:\(media)") }
             let subcategory = metadata["subcategory"] as? String
-            if ["posts", "reels"].contains(subcategory), let post = string(metadata["post_id"]), let num = metadata["num"] as? Int {
-                out.insert("igp:\(post):\(num)")
+            // D-135: a highlight's item is also known as itself, as the bridge keys it.
+            if let media, !media.hasSuffix("_cover"), ["highlights", "highlight", "highlights-covers"].contains(subcategory),
+               let highlight = string(metadata["post_id"])
+            {
+                out.insert(highlightKey(highlight: highlight, media: media))
             }
+            // A post's place names a file only when nothing else does: a carousel's items move when one is removed or the
+            // post is reordered, so a file with a media id is known by that alone and marks only its own place as held
+            // (`igpost:<post>:<num>`, D-148 (1)).
+            if positionalSubcategories.contains(subcategory ?? ""), let post = string(metadata["post_id"]),
+               let num = metadata["num"] as? Int
+            {
+                out.insert(media != nil ? heldPlace(post: post, num: num) : "igp:\(post):\(num)")
+            }
+        }
+        return out
+    }
+
+    /// Parts whose files have a place in a post: the bridge's `POSITIONAL_SUBCATEGORIES`, kept the same (B12-3).
+    static let positionalSubcategories: Set<String> = ["posts", "post", "reels", "reel", "tagged", "reposts", "user"]
+
+    /// A place in a post that a file with a media id holds now (`igpost:<post id>:<num>`). Never a bridge key.
+    public static func heldPlace(post: String, num: Int) -> String { "igpost:\(post):\(num)" }
+
+    /// The remembered keys to send for a folder (D-148, replacing D-144 (3) to D-147 (3) on places): a remembered place
+    /// `igp:<post>:<num>` is sent unless a file the folder holds now, known by its media id, has that place; items move in
+    /// a post, so that file's media id says which item it is, and the place no longer does.
+    public static func sendable(recorded: Set<String>, present: Set<String>) -> Set<String> {
+        recorded.filter { key in
+            guard key.hasPrefix("igp:") else { return !key.hasPrefix("igpost:") }
+            return !present.contains("igpost:" + key.dropFirst(4))
+        }
+    }
+
+    /// The identities of a file in an account folder: its metadata's, and its name's when the metadata names no media (a
+    /// file saved before 1.8). A media id read from a name is added but never stands for the file's place: a custom name
+    /// template can put another id there (audit 2026-12-16-12, I12-2).
+    public static func fileIdentities(fileName: String, metadata: [String: Any]?) -> Set<String> {
+        guard let metadata, (metadata["category"] as? String) == "instagram" else { return identities(fileName: fileName) }
+        let out = identities(fileName: "", metadata: metadata)
+        guard metadata["media_id"] == nil else { return out }
+        return out.union(identities(fileName: fileName))
+    }
+
+    /// The key of a highlight's item (D-135): `igh:<highlight id>:<media id>`.
+    public static func highlightKey(highlight: String, media: String) -> String {
+        "igh:\(highlight):\(media)"
+    }
+
+    /// The media id of an item's key, `ig:<media id>` or `igh:<highlight id>:<media id>`.
+    public static func mediaID(ofKey key: String) -> String? {
+        if key.hasPrefix("igh:") { return key.split(separator: ":", omittingEmptySubsequences: false).last.map(String.init) }
+        if key.hasPrefix("ig:") { return String(key.dropFirst(3)) }
+        return nil
+    }
+
+    /// Every highlight item of a media id in `keys` (`ig:<media id>` or `igh:<highlight id>:<media id>`) that no file in
+    /// the folder holds now: a media the person deleted stays out as a highlight item too, whichever folder or highlight
+    /// it was saved in (D-141, replacing D-137 (8)). Every file of a media holds `ig:<media id>`, so that is the test.
+    public static func deletedHighlightKeys(_ keys: Set<String>, present: Set<String>) -> Set<String> {
+        var out = Set<String>()
+        for key in keys {
+            guard let media = mediaID(ofKey: key), !media.isEmpty, !media.hasSuffix("_cover"),
+                  !present.contains("ig:\(media)") else { continue }
+            out.insert("igh:*:\(media)")
         }
         return out
     }

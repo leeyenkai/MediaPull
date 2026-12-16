@@ -79,6 +79,8 @@ final class EditorModel: UnsavedEditing {
     var message: String?
     /// The photo carries HDR, which a cropped copy cannot keep yet (R-4203); turning it alone keeps it.
     var hasGainMap = false
+    /// A turn or flip alone keeps the HDR (false for a HEIC with an ISO gain map, E9-1).
+    var turnKeepsHDR = true
     var isCropped: Bool { crop.width < 0.999 || crop.height < 0.999 }
     var isSaving = false
     var hasUnsavedChanges: Bool { hasImageEdits || hasNameChange }
@@ -97,6 +99,8 @@ final class EditorModel: UnsavedEditing {
             : "“\(url.lastPathComponent)” is no longer there (it was moved or deleted since it was opened), so nothing was changed."
     }
     private var format: MediaFormat = .jpeg
+    /// The file itself is a JPEG or HEIC, so a turn or flip alone keeps its image data (a WebP saved as JPEG does not).
+    private var sourceKeepsFormat = false
 
     init(request: EditorRequest, window: WindowModel?) {
         self.request = request
@@ -115,7 +119,9 @@ final class EditorModel: UnsavedEditing {
 
     var outputSize: PixelSize? {
         guard let working else { return nil }
+        // lint:allow unsafe-int a crop fraction of a decoded picture
         return PixelSize(width: Int((crop.width * CGFloat(working.width)).rounded()),
+                         // lint:allow unsafe-int a crop fraction of a decoded picture
                          height: Int((crop.height * CGFloat(working.height)).rounded()))
     }
 
@@ -174,8 +180,13 @@ final class EditorModel: UnsavedEditing {
             return
         }
         self.format = format
+        sourceKeepsFormat = await Task.detached(priority: .userInitiated) {
+            Sniffer.resolve(Sniffer.sniff(MediaConverter.head(of: file)).format, fileExtension: file.pathExtension) == format
+        }.value
         if case .item = request.subject { fileExtension = format.fileExtension }
-        hasGainMap = await Task.detached(priority: .utility) { ImageEditing.hasGainMap(file) }.value
+        (hasGainMap, turnKeepsHDR) = await Task.detached(priority: .utility) {
+            (ImageEditing.hasGainMap(file), ImageEditing.turnKeepsGainMap(file))
+        }.value
         let image = await Task.detached(priority: .userInitiated) { ImageEditing.loadOriented(file) }.value
         original = image
         working = image
@@ -280,12 +291,17 @@ final class EditorModel: UnsavedEditing {
         try FileManager.default.createDirectory(at: WindowModel.editsCache, withIntermediateDirectories: true)
         let output = WindowModel.editsCache.appendingPathComponent(UUID().uuidString + "." + format.fileExtension)
         let (crop, format, source, reorientation) = (crop, format, sourceFile, reorientation)
-        let uncropped = crop.width >= 0.999 && crop.height >= 0.999
+        let lossless = crop.width >= 0.999 && crop.height >= 0.999 && sourceKeepsFormat
         try await Task.detached(priority: .userInitiated) {
             // Only turned or flipped: a JPEG or HEIC keeps its exact image data and gets a new orientation tag (lossless).
-            if uncropped, format == .jpeg || format == .heic, let source {
-                try ImageEditing.writeReoriented(source, by: reorientation, to: output)
-                return
+            // A file ImageIO will not rewrite that way (a HEIC with an ISO gain map) is re-encoded instead (E8-1).
+            if lossless, format == .jpeg || format == .heic, let source {
+                do {
+                    try ImageEditing.writeReoriented(source, by: reorientation, to: output)
+                    return
+                } catch {
+                    try? FileManager.default.removeItem(at: output)
+                }
             }
             guard let image = ImageEditing.cropped(working, to: crop) else { throw ImageConversionError.cannotWrite }
             try ImageEditing.write(image, format: format, metadataFrom: source, to: output)

@@ -7,10 +7,14 @@ import MediaPullLibrary
 public struct ImportItem: Sendable, Equatable {
     public var entry: DeviceEntry
     public var clipOf: String?
+    /// The record's key of the photo a clip or RAW's JPEG goes with, imported now or earlier: a member whose photo was
+    /// placed before (a later Import New, a resumed import, Retry Failed) joins it while it is in the import folder (D-143).
+    public var photoKey: String?
 
-    public init(entry: DeviceEntry, clipOf: String? = nil) {
+    public init(entry: DeviceEntry, clipOf: String? = nil, photoKey: String? = nil) {
         self.entry = entry
         self.clipOf = clipOf
+        self.photoKey = photoKey
     }
 }
 
@@ -45,11 +49,14 @@ public enum ImportPlan {
     }
 
     /// `imported`: keys from the record of this device; `existing`: `existingKey` of the files in the destination.
-    public static func make(_ entries: [DeviceEntry], imported: Set<String>, existing: Set<String>, includeClips: Bool) -> Result {
+    public static func make(_ entries: [DeviceEntry], imported: Set<String>, offsets: [String: Int] = [:], existing: Set<String>,
+                            includeClips: Bool) -> Result
+    {
         let media = entries.filter(\.isMedia)
         let clips = clips(in: media)
+        let record = ImportRecord(imported, offsets: offsets)
         let wanted = { (entry: DeviceEntry) in
-            !imported.contains(entry.importKey) && !existing.contains(existingKey(name: entry.name, size: entry.size))
+            !record.holds(entry) && !existing.contains(existingKey(name: entry.name, size: entry.size))
         }
         var items: [ImportItem] = []
         var skipped = 0, leftOut = 0
@@ -65,8 +72,9 @@ public enum ImportPlan {
             if photoWanted { items.append(ImportItem(entry: entry)) } else { skipped += 1 }
             for clip in clipsByPhoto[entry.id] ?? [] {
                 if wanted(clip) {
-                    // Placed under the photo's name only when the photo comes in the same import.
-                    items.append(ImportItem(entry: clip, clipOf: photoWanted ? entry.id : nil))
+                    // Under the photo's name when the photo comes in the same import, or beside the photo imported before.
+                    items.append(ImportItem(entry: clip, clipOf: photoWanted ? entry.id : nil,
+                                            photoKey: photoWanted ? entry.importKey : record.matchingKey(entry) ?? entry.importKey))
                 } else {
                     skipped += 1
                 }
@@ -81,9 +89,12 @@ public actor ImportedIndex {
     struct Stored: Codable {
         var device: String
         var keys: [String]
-        /// Version 2: where each imported file was placed, so a later delete from the device can check the copy is still
-        /// there and whole (Phase 5). Records from before have none, and never allow a delete.
+        /// Version 2: where each imported file was placed, with its size and checksum. Devices are only read (R-4107), so
+        /// nothing reads these yet (round 19, B19).
         var placed: [String: Placed]?
+        /// Version 3: the Mac's offset from UTC, in seconds, at each name key's date when it was imported, so a file read
+        /// later in another time zone is matched by that change only (D-137). Records from before have none.
+        var offsets: [String: Int]?
     }
 
     /// A placed copy: a reference that follows it through moves and renames on its volume, its size and checksum.
@@ -97,6 +108,7 @@ public actor ImportedIndex {
     let deviceName: String
     private var keys: Set<String> = []
     private var placed: [String: Placed] = [:]
+    private var offsets: [String: Int] = [:]
     private var unsaved = 0
 
     public init(folder: URL, device: DeviceIdentity) {
@@ -106,6 +118,7 @@ public actor ImportedIndex {
         let stored = Self.read(url)
         keys = Set(stored?.keys ?? [])
         placed = stored?.placed ?? [:]
+        offsets = stored?.offsets ?? [:]
     }
 
     /// A file that cannot be read is set aside, never written over.
@@ -118,17 +131,20 @@ public actor ImportedIndex {
         return nil
     }
 
-    /// Where the copy of `key` is now, when it is still the copy that was placed (same size and checksum).
-    public func verifiedCopy(of key: String) -> URL? {
-        guard let record = placed[key], let path = OperationJournal.resolve(record.reference) else { return nil }
+    /// The copy of `key` placed before, while it is in `folder` (the import folder), followed through a rename there. A
+    /// member joins its photo there and nowhere else (D-143). A name alone never says it is that photo: another device's
+    /// photo may hold it now (audit 2026-12-15-8, A8-2).
+    public func placedCopy(of key: String, in folder: URL) -> URL? {
+        guard let record = placed[key], let path = OperationJournal.resolve(record.reference),
+              FileManager.default.fileExists(atPath: path) else { return nil }
         let url = URL(fileURLWithPath: path)
-        guard let size = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)?.int64Value, size == record.size,
-              (try? Self.sha256(of: url)) == record.sha256
-        else { return nil }
+        guard url.deletingLastPathComponent().resolvingSymlinksInPath().path == folder.resolvingSymlinksInPath().path else { return nil }
         return url
     }
 
     public func all() -> Set<String> { keys }
+
+    public func allOffsets() -> [String: Int] { offsets }
 
     public func contains(_ key: String) -> Bool { keys.contains(key) }
 
@@ -140,6 +156,9 @@ public actor ImportedIndex {
         {
             placed[key] = Placed(reference: reference, size: size, sha256: sha)
         }
+        if key.hasPrefix("n:"), let bar = key.lastIndex(of: "|"), let seconds = Int(key[key.index(after: bar)...]) {
+            offsets[key] = TimeZone.current.secondsFromGMT(for: Date(timeIntervalSince1970: TimeInterval(seconds)))
+        }
         guard keys.insert(key).inserted || url != nil else { return }
         unsaved += 1
         if unsaved >= 20 { save() }
@@ -147,7 +166,7 @@ public actor ImportedIndex {
 
     public func save() {
         unsaved = 0
-        let stored = Stored(device: deviceName, keys: keys.sorted(), placed: placed)
+        let stored = Stored(device: deviceName, keys: keys.sorted(), placed: placed, offsets: offsets)
         guard let data = try? JSONEncoder().encode(stored) else { return }
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         // lint:allow silent-write the record is MediaPull's own; without it Import New still skips files in the destination
@@ -168,6 +187,7 @@ public actor ImportedIndex {
     public func forget() {
         keys = []
         placed = [:]
+        offsets = [:]
         unsaved = 0
         try? FileManager.default.removeItem(at: url)
     }
@@ -195,7 +215,13 @@ public enum DeviceImporter {
             }
             progress(number, items.count, item.entry.name)
             do {
-                let placed = try await importOne(item, from: source, into: destination, photoNames: placedNames)
+                // A member whose photo is not placed by this run joins the copy placed before while it is in the import folder;
+                // never a copy moved elsewhere since (D-143). Otherwise it takes a free name there, a shot of its own.
+                var beside: URL?
+                if item.clipOf.flatMap({ placedNames[$0] }) == nil, let key = item.photoKey {
+                    beside = await index.placedCopy(of: key, in: destination)
+                }
+                let placed = try await importOne(item, from: source, into: destination, photoNames: placedNames, beside: beside)
                 placedNames[item.entry.id] = placed.deletingPathExtension().lastPathComponent
                 outcome.placed.append(placed)
                 await index.record(item.entry.importKey, placedAt: placed)
@@ -234,12 +260,18 @@ public enum DeviceImporter {
     }
 
     static func importOne(_ item: ImportItem, from source: any DeviceSource, into destination: URL,
-                          photoNames: [String: String]) async throws -> URL
+                          photoNames: [String: String], beside photo: URL? = nil) async throws -> URL
     {
         let fm = FileManager.default
-        let staging = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: destination, create: true)
+        let folder = photo?.deletingLastPathComponent() ?? destination
+        let staging = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: folder, create: true)
         defer { try? fm.removeItem(at: staging) }
-        let name = name(for: item, photoNames: photoNames)
+        var name = name(for: item, photoNames: photoNames)
+        if let photo {
+            let ext = (item.entry.name as NSString).pathExtension
+            let base = photo.deletingPathExtension().lastPathComponent
+            name = FileNaming.sanitize(ext.isEmpty ? base : "\(base).\(ext)")
+        }
         let staged = staging.appendingPathComponent(name)
         try await source.download(item.entry, to: staged) { _ in }
         let got = (try? fm.attributesOfItem(atPath: staged.path)[.size] as? NSNumber)?.int64Value ?? -1
@@ -249,7 +281,7 @@ public enum DeviceImporter {
         }
         // A clip joins the photo it was imported with, only when that photo was placed; anything else, and a clip whose
         // photo failed, takes a name no other shot there has (audit 2026-11-21-12, A12-m1).
-        let joining = item.clipOf.map { photoNames[$0] != nil } ?? false
-        return try await FileOps.place(staged, as: destination.appendingPathComponent(name), with: .none, joining: joining).url
+        let joining = photo != nil || (item.clipOf.map { photoNames[$0] != nil } ?? false)
+        return try await FileOps.place(staged, as: folder.appendingPathComponent(name), with: .none, joining: joining).url
     }
 }

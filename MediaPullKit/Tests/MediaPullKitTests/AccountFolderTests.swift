@@ -44,7 +44,11 @@ final class AccountFolderTests: XCTestCase {
         let renamed = InstagramIdentity.identities(fileName: "Holiday.jpg", metadata: [
             "category": "instagram", "subcategory": "posts", "post_id": "300", "num": 2, "media_id": "301",
         ])
-        XCTAssertEqual(renamed, ["ig:301", "igp:300:2"])
+        XCTAssertEqual(renamed, ["ig:301", "igpost:300:2"], "a file with a media id is never known by its place (I8-1)")
+        let noMedia = InstagramIdentity.identities(fileName: "Holiday.jpg", metadata: [
+            "category": "instagram", "subcategory": "posts", "post_id": "300", "num": 2,
+        ])
+        XCTAssertEqual(noMedia, ["igp:300:2"], "without one, its place names it (D-79)")
         let story = InstagramIdentity.identities(fileName: "Story.jpg", metadata: [
             "category": "instagram", "subcategory": "stories", "post_id": "9", "num": 1,
         ])
@@ -243,7 +247,7 @@ final class AccountFolderTests: XCTestCase {
         file("alice/Sorted/Beach/renamed.jpg", account: "alice", extra: ["post_id": "500", "num": 1, "media_id": "501"])
         let index = AccountFolders.index(root.appendingPathComponent("alice"))
         XCTAssertEqual(index.files, 2)
-        XCTAssertEqual(index.identities, ["ig:3008811223344556677", "ig:501", "igp:500:1"])
+        XCTAssertEqual(index.identities, ["ig:3008811223344556677", "ig:501", "igpost:500:1"])
     }
 
     func testTargetIsTheExistingFolderAndNeverNested() {

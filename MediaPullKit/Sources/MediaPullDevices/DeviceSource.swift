@@ -82,8 +82,52 @@ public struct DeviceEntry: Sendable, Hashable, Identifiable {
     /// How the record of imports knows this file (R-4105).
     public var importKey: String {
         if let fingerprint, !fingerprint.isEmpty { return "f:\(fingerprint)" }
-        let taken = taken.map { String(Int($0.timeIntervalSince1970)) } ?? "-"
-        return "n:\(name.precomposedStringWithCanonicalMapping.lowercased())|\(size)|\(taken)"
+        return "\(nameAndSize)|\(takenSeconds.map(String.init) ?? "-")"
+    }
+
+    var nameAndSize: String { "n:\(name.precomposedStringWithCanonicalMapping.lowercased())|\(size)" }
+
+    var takenSeconds: Int? { taken.flatMap { SafeNumber.int($0.timeIntervalSince1970, in: Int(Int64.min / 2) ... Int(Int64.max / 2)) } }
+}
+
+/// The record of a device's imports, ready to ask about a file (R-4105). A card's FAT dates, and an MTP date without a zone,
+/// are local times read in the Mac's time zone now, so after the zone changes the same file is the same name and size at a
+/// time shifted by whole quarter hours, up to 14 hours either way: it is still imported (audit 2026-12-14-2, R2-M2, D-136).
+public struct ImportRecord: Sendable {
+    public let keys: Set<String>
+    private let offsets: [String: Int]
+    private let times: [String: [(seconds: Int, key: String)]]
+
+    /// `offsets`: the Mac's offset from UTC when each name key was recorded (D-137); keys without one are older.
+    public init(_ keys: Set<String>, offsets: [String: Int] = [:]) {
+        self.keys = keys
+        self.offsets = offsets
+        var times: [String: [(seconds: Int, key: String)]] = [:]
+        for key in keys where key.hasPrefix("n:") {
+            guard let bar = key.lastIndex(of: "|"), let seconds = Int(key[key.index(after: bar)...]) else { continue }
+            times[String(key[..<bar]), default: []].append((seconds, key))
+        }
+        self.times = times
+    }
+
+    public func holds(_ entry: DeviceEntry) -> Bool { matchingKey(entry) != nil }
+
+    /// The key under which the record holds this file, if it does.
+    public func matchingKey(_ entry: DeviceEntry) -> String? {
+        if keys.contains(entry.importKey) { return entry.importKey }
+        guard entry.fingerprint?.isEmpty ?? true, let seconds = entry.takenSeconds, let taken = entry.taken,
+              let known = times[entry.nameAndSize]
+        else {
+            return nil
+        }
+        let now = TimeZone.current.secondsFromGMT(for: taken)
+        return known.first { other in
+            let shift = seconds - other.seconds
+            // Read in a zone `recorded` seconds from UTC then and `now` seconds now: the same local time moves by their
+            // difference, and by nothing else (D-137). An older record says no zone: any whole quarter hour up to 14 hours.
+            if let recorded = offsets[other.key] { return shift != 0 && shift == recorded - now }
+            return abs(shift) % 900 == 0 && abs(shift) <= 14 * 3600
+        }?.key
     }
 }
 

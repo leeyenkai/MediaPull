@@ -43,7 +43,13 @@ RULES = [
     {
         "id": "unsafe-int",
         "why": "Int64(Double) and Int(Double) trap on NaN, infinity and large values; use SafeNumber",
-        "pattern": re.compile(r"\bInt(64)?\((?!exactly|clamping|truncatingIfNeeded)[^)]*\.double\b|\.double\.map \{ Int"),
+        # A rounded value is a Double too: one read from a page or a file can be anything (audit 2026-12-14-2, W-C1).
+        "pattern": re.compile(r"\bInt(64)?\((?!exactly|clamping|truncatingIfNeeded)[^)]*\.double\b|\.double\.map \{ Int"
+                              r"|\bInt(64)?\((?!exactly|clamping|truncatingIfNeeded|SafeNumber)[^\n]*\.rounded\("
+                              # Duration.seconds traps at 2^63 seconds, which a file's header can claim (2026-12-14-3).
+                              r"|\bDuration\.seconds\((?![0-9])"
+                              # A player's clock or a length in seconds follows what a header claims (2026-12-14-5, C5-1).
+                              r"|\bInt(64)?\((\w+\.)?(at|time|seconds|duration)\)"),
         "paths": [APP, KIT],
     },
     {

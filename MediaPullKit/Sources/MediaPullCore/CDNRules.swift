@@ -307,9 +307,9 @@ public enum VariantRanker {
     public static func best(_ variants: [MediaVariant]) -> String? {
         let usable = variants.filter { !$0.hasFailed }
         guard !usable.isEmpty else { return variants.first?.id }
-        let knownPixels = usable.compactMap { effectivePixels($0) }.max() ?? 0
+        let known = knownPixels(usable), playing = playingPixels(usable)
         return usable.max { lhs, rhs in
-            score(lhs, knownPixels: knownPixels).lexicographicallyPrecedes(score(rhs, knownPixels: knownPixels))
+            score(lhs, known, playing: playing).lexicographicallyPrecedes(score(rhs, known, playing: playing))
         }?.id
     }
 
@@ -320,9 +320,10 @@ public enum VariantRanker {
         guard let bestID = best(variants), let chosen = usable.first(where: { $0.id == bestID }) else { return nil }
         let others = usable.filter { $0.id != bestID }
         guard !others.isEmpty else { return "The only version that can be saved." }
-        let knownPixels = usable.compactMap { effectivePixels($0) }.max() ?? 0
-        let mine = score(chosen, knownPixels: knownPixels)
-        let runnerUp = others.map { score($0, knownPixels: knownPixels) }.max { $0.lexicographicallyPrecedes($1) } ?? mine
+        let known = knownPixels(usable)
+        let playing = playingPixels(usable)
+        let mine = score(chosen, known, playing: playing)
+        let runnerUp = others.map { score($0, known, playing: playing) }.max { $0.lexicographicallyPrecedes($1) } ?? mine
         let rule = mine.indices.first { mine[$0] != runnerUp[$0] } ?? 0
         switch rule {
         case 0:
@@ -330,6 +331,11 @@ public enum VariantRanker {
                 return "Probably the full-size original (worked out from the address; checked before saving)."
             }
             if chosen.origin == .link, chosen.pixelSize == nil { return "The full-size file the page links to." }
+            if chosen.sizeIsGuessed, chosen.pixelSize == nil {
+                return chosen.origin == .lazy ? "Probably the full-size picture the page loads later (checked before saving)."
+                    : "Probably the full-size picture the page names (checked before saving)."
+            }
+            if chosen.sizeIsUnknown { return "A version the page lists whose size is not known yet (checked before saving)." }
             return "The most pixels."
         case 1: return "The highest-density version among those of the same size."
         case 2: return "Already in a normal format at the same size, so nothing is converted."
@@ -347,14 +353,34 @@ public enum VariantRanker {
         return nil
     }
 
-    private static func score(_ variant: MediaVariant, knownPixels: Int) -> [Double] {
+    /// The most pixels known among an item's versions, measured or promised by a width.
+    private static func knownPixels(_ usable: [MediaVariant]) -> Int {
+        usable.compactMap { effectivePixels($0) }.max() ?? 0
+    }
+
+    /// The size of the video source playing (the one measured), which an unmeasured source of the same video counts as.
+    private static func playingPixels(_ usable: [MediaVariant]) -> Int {
+        usable.filter(isVideoSource).compactMap { $0.pixelSize?.pixels }.max() ?? 0
+    }
+
+    /// A video's source, whichever way it was found (a `<source>`, `og:video`, a fetch; S10-3).
+    static func isVideoSource(_ variant: MediaVariant) -> Bool {
+        variant.origin == .video || variant.format?.kind == .video && !variant.requiresEngine
+    }
+
+    private static func score(_ variant: MediaVariant, _ known: Int, playing: Int) -> [Double] {
         var pixels = Double(effectivePixels(variant) ?? 0)
-        // Derived originals and links to media files (lightbox targets) are usually the full-size
-        // image; they win until a probe shows otherwise.
-        if variant.isDerived || variant.origin == .link, !variant.hasFailed, variant.pixelSize == nil {
-            pixels = Double(knownPixels) + 1
-        }
-        if variant.requiresEngine, variant.pixelSize == nil { pixels = Double(knownPixels) + 0.5 }
+        let unmeasured = !variant.hasFailed && variant.pixelSize == nil
+        // A version whose size is a guess (`sizeIsGuessed`: a CDN rule's original, a lightbox link, a lazy-load address,
+        // an unsized meta or fetched picture) is usually the full-size picture: it wins until measured, and a save
+        // compares it with the next listed version if it turns out narrower (D-143 to D-145). A listed picture whose size
+        // nothing tells ranks above every size known but below a guess, which names the full size (D-153 (1)).
+        if variant.sizeIsGuessed, unmeasured { pixels = Double(known) + 1 }
+        if variant.sizeIsUnknown { pixels = Double(known) + 0.75 }
+        // A video's other sources count as the size playing until a probe measures them, so a larger one measured wins
+        // and, at the same size, the normal format does (D-145; audit 2026-12-15-9, B9-1).
+        if isVideoSource(variant), unmeasured { pixels = Double(playing) }
+        if variant.requiresEngine, variant.pixelSize == nil { pixels = Double(known) + 0.5 }
         if variant.origin == .engineThumbnail { pixels = -1 }
         let density = variant.density ?? 0
         let normal: Double = (variant.format?.isNormal ?? false) ? 1 : 0

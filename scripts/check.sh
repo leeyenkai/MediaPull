@@ -115,7 +115,31 @@ else
 fi
 
 echo "== Swift tests"
-(cd MediaPullKit && swift test --scratch-path "$CACHE/spm" 2>&1 | grep -E "Executed [0-9]+ tests|error:|failed" | tail -3) || FAILED=1
+# Tests that use a Trash or exFAT run on small disk images of their own, never the person's Trash (audit 2026-12-15-7, F7-5).
+VOLUMES="$(mktemp -d "${TMPDIR:-/tmp}/mediapull-volumes.XXXXXX")"
+TESTVOL="" TESTFAT=""
+detach_test_volumes() {
+  for volume in "$TESTVOL" "$TESTFAT"; do
+    if [[ -n "$volume" && -d "$volume" ]]; then hdiutil detach "$volume" -force >/dev/null 2>&1 || true; fi
+  done
+  rm -rf "$VOLUMES"
+}
+trap detach_test_volumes EXIT
+hdiutil create -size 128m -fs APFS -volname MPTESTVOL "$VOLUMES/apfs.dmg" >/dev/null 2>&1 || true
+hdiutil create -size 64m -fs ExFAT -volname MPTESTFAT "$VOLUMES/exfat.dmg" >/dev/null 2>&1 || true
+TESTVOL="$(hdiutil attach -nobrowse "$VOLUMES/apfs.dmg" 2>/dev/null | awk -F'\t' '/MPTESTVOL/ {print $NF}' | tail -1 || true)"
+TESTFAT="$(hdiutil attach -nobrowse "$VOLUMES/exfat.dmg" 2>/dev/null | awk -F'\t' '/MPTESTFAT/ {print $NF}' | tail -1 || true)"
+for volume in "$TESTVOL" "$TESTFAT"; do if [[ -n "$volume" ]]; then touch "$volume/.metadata_never_index"; fi; done
+if [[ -z "$TESTVOL" || -z "$TESTFAT" ]]; then
+  # Never run the Trash tests without their images: an empty path is the current folder (audit 2026-12-16-13, B13-3).
+  echo "error: the test disk images could not be attached, so the Swift tests were not run"
+  FAILED=1
+else
+  (cd MediaPullKit && MEDIAPULL_TEST_VOLUME="$TESTVOL" MEDIAPULL_EXFAT="$TESTFAT" swift test --scratch-path "$CACHE/spm" 2>&1 \
+    | grep -E "Executed [0-9]+ tests|error:|failed" | tail -3) || FAILED=1
+fi
+detach_test_volumes
+trap - EXIT
 
 echo "== Bridge tests"
 if [[ -x "$CACHE/engines/python/bin/python3" ]]; then
@@ -154,9 +178,10 @@ else
   OUT="$(mktemp -d "${TMPDIR:-/tmp}/mediapull-selftest.XXXXXX")"
   if [[ -x "$APP" ]]; then
     RESULTS="$(NSUnbufferedIO=YES "$APP" -NSAppSleepDisabled YES --selftest-url about:blank --selftest-out "$OUT" \
-      --selftest-update 2>&1 | grep -E "(update|replace|notes): (PASS|FAIL)" | tee /dev/stderr)"
+      --selftest-update 2>&1 | grep -E "(update|replace|notes|paste): (PASS|FAIL)" | tee /dev/stderr)"
     # Editor Replace and ⌘Z through the whole app (D-107), then the account folder updates.
-    grep -q "replace: PASS" <<<"$RESULTS" && grep -q "notes: PASS" <<<"$RESULTS" && grep -q "update: PASS" <<<"$RESULTS" \
+    grep -q "replace: PASS" <<<"$RESULTS" && grep -q "notes: PASS" <<<"$RESULTS" && grep -q "paste: PASS" <<<"$RESULTS" \
+      && grep -q "update: PASS" <<<"$RESULTS" \
       && ! grep -q ": FAIL" <<<"$RESULTS" || FAILED=1
     # Save As in the Downloads pane never redirects (D-108): Instagram, videos and galleries, offline.
     rm -rf "$OUT"; OUT="$(mktemp -d "${TMPDIR:-/tmp}/mediapull-selftest.XXXXXX")"

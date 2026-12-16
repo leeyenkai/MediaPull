@@ -1,5 +1,6 @@
 import AppKit
 import AVKit
+import MediaPullCore
 import SwiftUI
 
 /// Edit/Frame's player (R-4609, R-4610): the system player view, with the playhead kept for the timeline and waveform.
@@ -22,7 +23,8 @@ final class EditPlayer {
         observer = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30), queue: .main) { [weak self] time in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                if time.isNumeric { self.time = max(0, time.seconds) }
+                // A header can claim 2^63 seconds and the clock follows it; nothing downstream sees more than SafeNumber allows.
+                if time.isNumeric { self.time = min(max(0, time.seconds), SafeNumber.maxSeconds) }
                 self.playing = self.player.rate != 0
             }
         }

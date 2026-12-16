@@ -520,7 +520,8 @@ struct RecordedDetails: Sendable {
             video += fields.compactMap { label, value in value.map { (label, $0) } }
             if let rate = audio.bitrate { video.append(("Bit rate", "\(rate / 1000) kbps")) }
         }
-        if let duration = details.duration {
+        if let duration = SafeNumber.seconds(details.duration) {
+            // lint:allow unsafe-int SafeNumber.seconds above
             video.append(("Length", Duration.seconds(duration).formatted(.time(pattern: .hourMinuteSecond))))
         }
         if let codec = details.codec { video.append(("Codec", codec)) }

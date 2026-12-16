@@ -623,6 +623,128 @@ def test_videos_say_which_playlist_they_came_from():
     assert meta["playlist_title"] == "Trips" and meta["playlist_id"] == "42" and meta["playlist_index"] == 3, meta
     assert meta["channel_id"] == "UC1" and len(meta["description"]) == 5000
 
+
+def test_a_highlight_item_is_not_kept_out_by_its_story():
+    """D-135 (audit 2026-12-14, I-M1): a highlight's item has a key of its own, so the story it came from never makes it
+    known; a media id the folder remembers but no longer holds keeps every highlight item of it out (D-141, D-142)."""
+    story = {"category": "instagram", "subcategory": "stories", "post_id": "500", "num": 2, "media_id": "88", "type": "story"}
+    item = {"category": "instagram", "subcategory": "highlights", "post_id": "1799", "num": 3, "media_id": "88",
+            "type": "highlight"}
+    cover = {"category": "instagram", "subcategory": "highlights", "post_id": "1799", "num": 1, "media_id": "1799_cover",
+             "type": "highlight"}
+    assert bridge.item_key(story, "x") == "ig:88"
+    assert bridge.item_key(item, "x") == "igh:1799:88"
+    assert bridge.item_key(cover, "x") == "ig:1799_cover", "covers keep their D-112 key"
+    tracker = bridge.tracker_for(None, {"ig:88"}, set(), None)
+    assert not tracker.observe(item, bridge.item_key(item, "x")), "a saved story never stands for the highlight item"
+    tracker = bridge.tracker_for(None, {"igh:1799:88"}, set(), None)
+    assert tracker.observe(item, bridge.item_key(item, "x"))
+    tracker = bridge.tracker_for(None, {"igh:*:88"}, set(), None)
+    assert tracker.observe(item, bridge.item_key(item, "x")), "deleted before the rule: not fetched again"
+    tracker = bridge.tracker_for(None, {"igh:*:88"}, set(), None)
+    assert not tracker.observe(story, bridge.item_key(story, "x")), "the wildcard names highlight items only"
+
+
+def test_a_story_and_its_highlights_are_staged_apart():
+    """D-136 (audit 2026-12-14-2, D2-M1): the engine's own name is the media id alone, so a story and each highlight made
+    from it shared one staged file, and a later copy found the earlier one's file instead of being fetched."""
+    with tempfile.TemporaryDirectory() as staging:
+        bridge.configure_gallery_dl({"url": "https://www.instagram.com/someone/", "include": ["stories", "highlights"]}, staging)
+        from gallery_dl import config, formatter
+        name = config.get(("extractor", "instagram"), "filename")
+        assert name == bridge.INSTAGRAM_STAGING_NAME, name
+        fmt = formatter.parse(name)
+        story = fmt.format_map({"post_id": "500", "media_id": "88", "extension": "jpg"})
+        first = fmt.format_map({"post_id": "1799", "media_id": "88", "extension": "jpg"})
+        second = fmt.format_map({"post_id": "1800", "media_id": "88", "extension": "jpg"})
+        assert len({story, first, second}) == 3, (story, first, second)
+        assert fmt.format_map({"media_id": "77", "extension": "jpg"}) == "77.jpg", "an item without a post keeps a name"
+
+
+def test_only_instagram_listings_end_at_the_first_old_post():
+    """D-137 (audit 2026-12-14-3, R3-M1): on other sites a quoted or reposted older post among newer ones is skipped by
+    the date window, never the end of the listing; Instagram's posts and Reels, in date order, still end there."""
+    import datetime
+    from gallery_dl import exception
+    tracker = bridge.tracker_for(None, set(), set(), None)
+    tracker.date_from = datetime.datetime(2026, 11, 14)
+    quoted = {"category": "bluesky", "date": datetime.datetime(2023, 5, 1)}
+    assert tracker.outside_dates(quoted, "posts") is True, "skipped, and the listing goes on"
+    assert tracker.outside_dates({"category": "twitter", "date": datetime.datetime(2020, 1, 1)}, "user") is True
+    tagged = {"category": "instagram", "date": datetime.datetime(2020, 1, 1)}
+    assert tracker.outside_dates(tagged, "tagged") is True, "the tagged tab is not in the posts' date order"
+    try:
+        tracker.outside_dates({"category": "instagram", "date": datetime.datetime(2020, 1, 1)}, "posts")
+        raise AssertionError("an old Instagram post ends its listing")
+    except exception.StopExtraction:
+        pass
+
+
+def test_a_reel_with_its_sound_listed_is_still_one_reel():
+    """D-138 (audit 2026-12-14-4): gallery-dl lists a Reel's sound as a second file even when sound is not downloaded, so
+    the Reel counted two files and was typed a post (posts/ instead of reels/, and shown as a carousel)."""
+    from gallery_dl import extractor, text
+    bridge.patch_instagram()
+    ex = extractor.find("https://www.instagram.com/alice/posts/")
+    ex._static_video = True; ex.videos_dash = True; ex._warn_video = False; ex._warn_image = 9
+    ex._highlight_covers = False; ex._user = None
+    ex._find_tags = text.re(r"#\w+").findall
+    reel = {
+        "pk": "3500000000000000001", "code": "DAbcdEFGhij", "taken_at": 1730000000, "product_type": "clips",
+        "caption": {"text": "hi"}, "user": {"pk": "1", "username": "alice", "full_name": "Alice"},
+        "image_versions2": {"candidates": [{"url": "https://cdn.example/x.jpg", "width": 1080, "height": 1920}]},
+        "video_versions": [{"url": "https://cdn.example/x.mp4", "width": 720, "height": 1280}],
+        "video_dash_manifest": "<MPD/>", "original_width": 1080, "original_height": 1920,
+        "clips_metadata": {"original_sound_info": {"progressive_download_url": "https://cdn.example/a.m4a",
+                                                   "audio_asset_id": "777", "original_audio_title": "Original audio",
+                                                   "duration_in_ms": 15000}},
+    }
+    data = ex._parse_post(dict(reel))
+    assert data["type"] == "reel", data["type"]
+    assert data["post_url"].endswith("/reel/DAbcdEFGhij/"), data["post_url"]
+    assert len(data["_files"]) == 1 and data["_files"][0].get("video_url"), data["_files"]
+
+def test_two_files_of_one_name_are_staged_apart():
+    """D-152 (1): two pictures of one album both called image.png are two staged files; one file keeps its name however
+    often its path is built."""
+    import tempfile as _tempfile
+    from gallery_dl import config, extractor, path
+
+    bridge.harden_gallery_dl_paths()
+    bridge.STATE["instagram"] = False
+    with _tempfile.TemporaryDirectory() as root:
+        config.clear()
+        config.set((), "extractor", {"base-directory": root, "directory": ["{category}"], "filename": "{name}.{extension}"})
+        found = extractor.find("https://example.org/a.jpg")
+        if hasattr(found, "initialize"):
+            found.initialize()
+        fmt = path.PathFormat(found)
+        names = []
+        for _ in range(2):
+            kwdict = {"category": "site", "name": "image", "extension": "png"}
+            fmt.set_directory(kwdict)
+            fmt.set_filename(kwdict)
+            fmt.build_path()
+            first = fmt.realpath
+            fmt.build_path()
+            assert fmt.realpath == first, (fmt.realpath, first)
+            names.append(os.path.basename(first))
+        assert names[0] != names[1] and all(name.endswith("_image.png") for name in names), names
+        # I17-1: a file whose metadata gives no name is named without the staging number; a given name is kept.
+        meta = {}
+        bridge.name_unstaged(meta, os.path.join(root, names[1]), fmt)
+        assert meta == {"filename": "image", "extension": "png"}, meta
+        class Many:
+            _mediapull_sequence = 1000000
+        meta = {}
+        bridge.name_unstaged(meta, os.path.join(root, "1000000_image.png"), Many())
+        assert meta["filename"] == "image", meta
+        meta = {"filename": "orig", "extension": "jpg"}
+        bridge.name_unstaged(meta, os.path.join(root, names[1]), fmt)
+        assert meta == {"filename": "orig", "extension": "jpg"}, meta
+        config.clear()
+
+
 if __name__ == "__main__":
     tests = [value for name, value in sorted(globals().items()) if name.startswith("test_")]
     for test in tests:

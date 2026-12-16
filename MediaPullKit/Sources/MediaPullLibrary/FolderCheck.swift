@@ -145,20 +145,28 @@ public enum ExtraCopies {
         public var bytes: Int64
         /// The Instagram post the file is a picture of, when it is one of several (R-4208).
         public var post: String?
+        /// The file leads a unit with other media (a Live Photo's clip, a RAW's JPEG), which go where it goes (R-4206).
+        public var hasMembers: Bool
 
-        public init(url: URL, pixels: Int, hasMetadata: Bool, created: Date, bytes: Int64, post: String? = nil) {
+        public init(url: URL, pixels: Int, hasMetadata: Bool, created: Date, bytes: Int64, post: String? = nil,
+                    hasMembers: Bool = false)
+        {
             self.url = url
             self.pixels = pixels
             self.hasMetadata = hasMetadata
             self.created = created
             self.bytes = bytes
             self.post = post
+            self.hasMembers = hasMembers
         }
     }
 
-    /// The copy to keep: the most pixels, then one with a metadata file, then the oldest, then the shortest path.
+    /// The copy to keep: one that leads a unit (its clip or RAW goes wherever it goes, so a lone copy kept instead would
+    /// send the only clip to the Trash: audit 2026-12-15-8, F8-2), then the most pixels, then one with a metadata file,
+    /// then the oldest, then the shortest path.
     public static func keeper(_ candidates: [Candidate]) -> Candidate? {
         candidates.min { a, b in
+            if a.hasMembers != b.hasMembers { return a.hasMembers }
             if a.pixels != b.pixels { return a.pixels > b.pixels }
             if a.hasMetadata != b.hasMetadata { return a.hasMetadata }
             if a.created != b.created { return a.created < b.created }
@@ -196,7 +204,11 @@ public enum ExtraCopies {
         }
         let hasMetadata = FileManager.default.fileExists(atPath: Sidecar.sidecarURL(for: url).path)
         let post = hasMetadata ? SourceInfo.read(sidecarOf: url)?.postKey : nil
+        let hasMembers = UnitFiles.companions(of: url).contains { member in
+            let ext = member.pathExtension.lowercased()
+            return ext != "json" && !MediaUnits.sideExtensions.contains(ext)
+        }
         return Candidate(url: url, pixels: pixels, hasMetadata: hasMetadata, created: values.creationDate ?? .distantFuture,
-                         bytes: Int64(size), post: post)
+                         bytes: Int64(size), post: post, hasMembers: hasMembers)
     }
 }

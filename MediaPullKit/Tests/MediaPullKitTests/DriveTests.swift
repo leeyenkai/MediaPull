@@ -46,13 +46,12 @@ final class DriveTests: XCTestCase {
         let moved = folder.appendingPathComponent("sorted/Beach.JPG")
         try fm.moveItem(at: copy, to: moved)
         let again = ImportedIndex(folder: folder.appendingPathComponent("records"), device: device)
-        let found = await again.verifiedCopy(of: "n:img_1.jpg|7|-")
+        let found = await again.placedCopy(of: "n:img_1.jpg|7|-", in: folder.appendingPathComponent("sorted"))
         XCTAssertEqual(found?.standardizedFileURL.resolvingSymlinksInPath().path, moved.standardizedFileURL.resolvingSymlinksInPath().path,
                        "the copy is followed through a move and a rename")
-        try Data("changed".utf8).write(to: moved)
-        let changed = await again.verifiedCopy(of: "n:img_1.jpg|7|-")
-        XCTAssertNil(changed, "a copy that changed is no longer proof the original is safe to delete")
-        let unknown = await again.verifiedCopy(of: "n:other|1|-")
+        let elsewhere = await again.placedCopy(of: "n:img_1.jpg|7|-", in: folder)
+        XCTAssertNil(elsewhere, "a member joins its photo only in the import folder (D-143)")
+        let unknown = await again.placedCopy(of: "n:other|1|-", in: folder)
         XCTAssertNil(unknown)
     }
 }

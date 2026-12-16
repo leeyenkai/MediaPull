@@ -58,13 +58,51 @@ public enum Volumes {
         return "/Volumes/\(parts[1])"
     }
 
+    /// Whether a file the analysis knows, missing from its scanned listing, is gone for good. Under a folder that was listed,
+    /// yes, but on a drive only when the drive mounted there is the one drive ever seen there: a card of the same name
+    /// (every Canon card is EOS_DIGITAL) lists without the first card's files (R-4305, audit 2026-12-14-2, R2-M1). A folder
+    /// that cannot be listed proves nothing; outside every scanned folder, only recent folders are remembered.
+    public static func analysisIsGone(_ path: String, reachable: [String], unreachable: [String], holding: [String],
+                                      keep: [String], seen: [String: Set<String>], mountedUUID: (String) -> String?) -> Bool
+    {
+        let onDrive = mountPoint(of: path) != nil
+        if reachable.contains(where: { path.hasPrefix($0 + "/") }) {
+            // Off the drives, a file the listing missed is gone only if it is not there now: a move or rename made while
+            // the scan was listing puts the analysis under a path the listing never saw (audit 2026-12-14-4, D-138).
+            let root = reachable.filter { path.hasPrefix($0 + "/") }.max { $0.count < $1.count }
+            return onDrive ? isGone(path, seen: seen, mountedUUID: mountedUUID) : !existsAsSpelled(path, below: root)
+        }
+        if unreachable.contains(where: { path.hasPrefix($0 + "/") }) { return false }
+        if holding.contains(where: { path.hasPrefix($0 + "/") }) { return false }
+        guard keep.contains(where: { path.hasPrefix($0 + "/") }) else { return true }
+        return isGone(path, seen: seen, mountedUUID: mountedUUID)
+    }
+
     /// Whether a path that is missing is gone for good (R-4305): only when the drive mounted where it was is the one drive
     /// ever seen there; with another drive of the same name, or one never seen, it is kept. Off the drives, it is gone.
     public static func isGone(_ path: String, seen: [String: Set<String>], mountedUUID: (String) -> String?) -> Bool {
-        if FileManager.default.fileExists(atPath: path) { return false }
+        // On a drive, every folder below the mount point is spelled as it is now, as off the drives (A17-3).
+        if existsAsSpelled(path, below: mountPoint(of: path)) { return false }
         guard let mount = mountPoint(of: path) else { return true }
         guard let current = mountedUUID(mount) else { return false }
         return seen[mount] == [current]
+    }
+}
+
+extension Volumes {
+    /// Whether a file is there under this very name: on a volume that ignores case, a file renamed `Beach.JPG` → `beach.jpg`
+    /// still answers to the old spelling, and its analysis would stay under both (audit 2026-12-16-15, B15-1). With `root`,
+    /// every folder below it is checked too, for a folder renamed by case (round 16, B16-1); never the root and above, whose
+    /// names (a drive's mount point) need not be what they are called.
+    static func existsAsSpelled(_ path: String, below root: String? = nil) -> Bool {
+        guard FileManager.default.fileExists(atPath: path) else { return false }
+        var url = URL(fileURLWithPath: path)
+        let stop = root.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
+        repeat {
+            if let name = (try? url.resourceValues(forKeys: [.nameKey]))?.name, name != url.lastPathComponent { return false }
+            url = url.deletingLastPathComponent()
+        } while stop.map { url.standardizedFileURL.path.count > $0.count && url.path != "/" } ?? false
+        return true
     }
 }
 

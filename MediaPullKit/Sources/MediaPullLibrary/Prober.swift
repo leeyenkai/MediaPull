@@ -65,7 +65,7 @@ public actor MediaProber {
         defer { release() }
         do {
             let (data, response) = try await gate.head(.get(variant.url, purpose: .probe, context: context), maxBytes: 65536)
-            guard (200 ..< 300).contains(response.statusCode) else { return ProbeResult(failedStatus: response.statusCode) }
+            guard (200 ..< 300).contains(response.statusCode) else { return Self.result(forStatus: response.statusCode) }
             let total = Self.totalSize(response, received: data.count)
             var result = Self.analyze(data, total: total, contentType: response.value(forHTTPHeaderField: "Content-Type"))
             // Follow-up ranges only when the server honours ranges, and never more than the range asked for.
@@ -102,9 +102,24 @@ public actor MediaProber {
             }
             return result
         } catch {
-            if case let GateError.http(status) = error { return ProbeResult(failedStatus: status) }
+            if case let GateError.http(status) = error { return Self.result(forStatus: status) }
+            // A lost connection or a timeout is for a while too, as when saving (audit 2026-12-15-11, A11-2); a host that
+            // refuses connections is gone (B12-1).
+            if let lost = error as? URLError, [.timedOut, .networkConnectionLost, .notConnectedToInternet].contains(lost.code)
+            {
+                return Self.result(forStatus: 503)
+            }
             return ProbeResult()
         }
+    }
+
+    /// A version the site refused for a while only (408, 429, a server error) is not known to fail: marked failed, it
+    /// would be left out of the save, and a smaller version saved in its place (audit 2026-12-14-4, D-137 (3)).
+    static func result(forStatus status: Int) -> ProbeResult {
+        guard status == 408 || status == 429 || (500 ..< 600).contains(status) else { return ProbeResult(failedStatus: status) }
+        var unknown = ProbeResult()
+        unknown.temporary = true
+        return unknown
     }
 
     static func totalSize(_ response: HTTPURLResponse, received _: Int) -> Int64? {

@@ -216,7 +216,8 @@ struct SizeField: View {
             Text(title).foregroundStyle(.secondary)
             TextField("any", value: Binding(
                 get: { bytes.map { Double($0) / 1024 } },
-                set: { newValue in bytes = newValue.map { Int64($0 * 1024) } }
+                // Typed numbers can be anything ("1e30", "∞") (D-137).
+                set: { newValue in bytes = newValue.flatMap { SafeNumber.bytes($0 * 1024) } }
             ), format: .number.precision(.fractionLength(0 ... 1)))
                 .textFieldStyle(.roundedBorder)
                 .frame(width: 56)

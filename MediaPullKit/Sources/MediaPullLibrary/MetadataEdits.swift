@@ -180,7 +180,8 @@ public extension OperationJournal {
         String(name.lowercased().prefix { $0 != "." })
     }
 
-    /// Another media file in the folder with the item's name but not of its unit: a `<name>.xmp` would be read for both.
+    /// Another shot in the folder with the item's name but not of its unit (a photo, RAW file or clip; a video or audio
+    /// file is none and reads no `.xmp`, D-151 (7)): a `<name>.xmp` would be read for both.
     static func sharesXMP(_ lead: URL, names: [String]) -> String? {
         let stem = lead.deletingPathExtension().lastPathComponent.lowercased()
         let members = Set(([lead.lastPathComponent] + MediaUnits.companions(ofLead: lead.lastPathComponent, in: names)).map {
@@ -189,7 +190,7 @@ public extension OperationJournal {
         return names.first { name in
             let lowered = name.lowercased()
             return (name as NSString).deletingPathExtension.lowercased() == stem && !members.contains(lowered)
-                && MediaFormat.fromExtension((name as NSString).pathExtension) != nil
+                && MediaUnits.takesPartInUnits(name) && !MediaUnits.sideExtensions.contains((name as NSString).pathExtension.lowercased())
         }
     }
 
@@ -208,9 +209,10 @@ extension OperationJournal {
     /// Writes each file of a unit beside itself and checks it; only when every one passed are they put in place. False
     /// (nothing changed) when one could not be written losslessly, so the caller writes a `.xmp` instead.
     func writeInPlace(_ files: [URL], _ edit: MetadataEdit, entry: inout JournalEntry, result: inout MetadataEditResult) throws -> Bool {
-        var staged: [(file: URL, copy: URL, before: MetadataValues, after: MetadataValues)] = []
+        var staged: [(file: URL, copy: URL, before: MetadataValues, after: MetadataValues, read: FileStamp?)] = []
         func discard() { for item in staged { try? fm.removeItem(at: item.copy) } }
         for file in files {
+            let read = FileStamp(of: file)
             let current = MetadataWriter.values(of: file)
             guard let after = edit.apply(to: current) else { continue }
             let copy = Self.hiddenName(beside: file)
@@ -223,13 +225,14 @@ extension OperationJournal {
                 discard()
                 throw error
             }
-            staged.append((file, copy, current.only(after.fields), after))
+            staged.append((file, copy, current.only(after.fields), after, read))
         }
         guard !staged.isEmpty else { return false }
         for (index, item) in staged.enumerated() {
             do {
                 let written = try putInPlace(item.copy, over: item.file, step: .metadata(path: item.file.path, before: item.before,
-                                                                                            after: item.after, made: false), entry: &entry)
+                                                                                            after: item.after, made: false), entry: &entry,
+                                             readAs: item.read)
                 result.rewritten.append(written)
             } catch {
                 // The ones already in place stay, recorded (⌘Z takes them back); the rest are not written.
@@ -245,6 +248,7 @@ extension OperationJournal {
     /// Writes `values` into the `.xmp` (made when there is none), as one recorded step.
     func writeXMP(_ xmp: URL, values: MetadataValues?, entry: inout JournalEntry, result: inout MetadataEditResult) throws -> Bool {
         guard let values else { return false }
+        let read = FileStamp(of: xmp)
         let existing = try? Data(contentsOf: xmp)
         let before = existing.map { MetadataWriter.values(ofXMP: $0) } ?? MetadataValues()
         let data: Data
@@ -257,17 +261,19 @@ extension OperationJournal {
         }
         // Only the fields the `.xmp` held: Undo makes the others absent again, so the file's own values show.
         let step = JournalStep.metadata(path: xmp.path, before: before.only(values.fields), after: values, made: existing == nil)
-        try writeXMPData(data, to: xmp, exists: existing != nil, step: step, entry: &entry)
+        try writeXMPData(data, to: xmp, exists: existing != nil, step: step, entry: &entry, readAs: read)
         result.xmpWritten.append(xmp.path)
         return true
     }
 
-    func writeXMPData(_ data: Data, to xmp: URL, exists: Bool, step: JournalStep?, entry: inout JournalEntry) throws {
+    func writeXMPData(_ data: Data, to xmp: URL, exists: Bool, step: JournalStep?, entry: inout JournalEntry,
+                      readAs read: FileStamp? = nil) throws
+    {
         let copy = Self.hiddenName(beside: xmp)
         try FileOps.writeNew(data, to: copy)
         do {
             if exists {
-                _ = try putInPlace(copy, over: xmp, step: step, entry: &entry)
+                _ = try putInPlace(copy, over: xmp, step: step, entry: &entry, readAs: read)
             } else {
                 if let step { record(step, entry: &entry) }
                 do {
@@ -306,7 +312,15 @@ extension OperationJournal {
     /// Puts the checked copy in the file's place (R-4503): the file's extended attributes, creation date and permissions
     /// go to the copy, the step is recorded, then the two swap names in one step where the drive can, else through a
     /// hidden name; the old bytes are then removed. Recorded before anything moves, so a stop part way is settled.
-    func putInPlace(_ copy: URL, over file: URL, step: JournalStep?, entry: inout JournalEntry) throws -> RewrittenFile {
+    func putInPlace(_ copy: URL, over file: URL, step: JournalStep?, entry: inout JournalEntry, readAs read: FileStamp? = nil) throws
+        -> RewrittenFile
+    {
+        // Another app saved the file after it was read: putting the copy in its place would throw that save away, and the
+        // old bytes are removed below (audit 2026-12-14-2, R2-B1, D-136).
+        if let read, FileStamp(of: file) != read {
+            throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey:
+                "“\(file.lastPathComponent)” changed while it was being edited, so it was left as it is. Try again"])
+        }
         let identity = AccountFolderRecord.number(of: file)
         try Self.carryAttributes(from: file, to: copy)
         // Hashed before the swap: the copy is complete and checked; the file's own content just before it is replaced.
@@ -334,7 +348,11 @@ extension OperationJournal {
             entry.swaps?[was.path] = nil
             save(entry)
         }
+        let changedMeanwhile = CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey:
+            "“\(file.lastPathComponent)” changed while it was being edited, so it was left as it is. Try again"])
+        var swapped = true
         if renamex_np(copy.path, file.path, UInt32(RENAME_SWAP)) != 0 {
+            swapped = false
             let code = errno
             guard code == ENOTSUP || code == EINVAL else {
                 forget()
@@ -359,13 +377,32 @@ extension OperationJournal {
                 throw error
             }
         }
+        // The bytes now set aside must be the ones that were read: a save by another app between that check and the swap
+        // goes back in its place, never deleted (audit 2026-12-14-3, D-137).
+        if let read, FileStamp(of: swapped ? copy : was) != read {
+            if swapped {
+                if renamex_np(copy.path, file.path, UInt32(RENAME_SWAP)) == 0 {
+                    try? fm.removeItem(at: copy)
+                    forget()
+                }
+            } else if (try? FileOps.renameExclusive(file, to: copy)) != nil, (try? FileOps.renameExclusive(was, to: file)) != nil {
+                try? fm.removeItem(at: copy)
+                forget()
+            }
+            throw changedMeanwhile
+        }
         // The old bytes (now under the copy's hidden name) go: the new file was proven to hold the same picture (D-125).
         try? fm.removeItem(at: copy)
         try? fm.removeItem(at: was)
         entry.swaps?[copy.path] = nil
         entry.swaps?[was.path] = nil
         noteReplaced(file.path, was: identity, in: &entry)
+        // Its metadata file is written again too, as a new file: Undo and Redo know it by its new number as well, so it
+        // goes back with its photo (audit 2026-12-14-3, D-137).
+        let sidecar = Sidecar.sidecarURL(for: file)
+        let sidecarWas = AccountFolderRecord.number(of: sidecar)
         Self.updateMetadataChecksum(of: file, to: sha)
+        if sidecarWas != nil { noteReplaced(sidecar.path, was: sidecarWas, in: &entry) }
         // Read afresh (a URL keeps values it read before): what a scan will compare against.
         let attributes = try? fm.attributesOfItem(atPath: file.path)
         return RewrittenFile(path: file.path, previous: previous, sha256: sha, size: (attributes?[.size] as? NSNumber)?.int64Value ?? 0,
@@ -473,6 +510,7 @@ extension OperationJournal {
                 return false
             }
         }
+        let read = FileStamp(of: url)
         let now = isXMP ? (MetadataWriter.values(ofXMPAt: url) ?? MetadataValues()) : MetadataWriter.values(of: url)
         // A Redo of a `.xmp` step whose field the `.xmp` did not hold before: it must not hold it now either, or a newer
         // edit gave it a value (audit 2026-11-21-6, A6-1).
@@ -500,14 +538,14 @@ extension OperationJournal {
                 }
                 if !trashed {
                     let step = again.map { JournalStep.metadata(path: path, before: $0.before, after: values, made: $0.made) }
-                    try writeXMPData(data, to: url, exists: true, step: step, entry: &entry)
+                    try writeXMPData(data, to: url, exists: true, step: step, entry: &entry, readAs: read)
                 }
             } else {
                 let copy = Self.hiddenName(beside: url)
                 try MetadataWriter.writeCopy(of: url, setting: values, to: copy)
                 let step = again.map { JournalStep.metadata(path: path, before: $0.before, after: values, made: false) }
                 do {
-                    let file = try putInPlace(copy, over: url, step: step, entry: &entry)
+                    let file = try putInPlace(copy, over: url, step: step, entry: &entry, readAs: read)
                     report.rewritten.append(file)
                     onReplaced?(file)
                 } catch {
@@ -536,5 +574,21 @@ extension MetadataValues {
         var copy = only(wanted)
         copy.fields = wanted
         return copy
+    }
+}
+
+/// What tells a file's content changed without reading it: its size, modification date and file number (a save that
+/// replaces the file gives it a new number). Taken before a file is read for an edit and checked before the edit is put in
+/// its place (D-136).
+public struct FileStamp: Equatable, Sendable {
+    let size: Int64?
+    let modified: Date?
+    let number: UInt64?
+
+    public init?(of url: URL) {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
+        size = (attributes[.size] as? NSNumber)?.int64Value
+        modified = attributes[.modificationDate] as? Date
+        number = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value
     }
 }
