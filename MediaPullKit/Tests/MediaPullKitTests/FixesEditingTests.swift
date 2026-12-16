@@ -189,10 +189,10 @@ final class FixesEditingTests: XCTestCase {
         await index.save()
         let stored = try XCTUnwrap(ImportedIndex.read(index.url))
         let placed = try XCTUnwrap(stored.placed?["n:img_1.jpg|7|-"])
-        XCTAssertNil(placed.sha256, "nothing reads a checksum, so none is made")
+        XCTAssertEqual(placed.sha256, "", "nothing reads a checksum, so none is made; the key stays for 1.9.2 (E23-2)")
         XCTAssertEqual(placed.size, 7)
         let text = try String(contentsOf: index.url, encoding: .utf8)
-        XCTAssertFalse(text.contains("sha256"))
+        XCTAssertTrue(text.contains("\"sha256\":\"\""))
         // A record from before, with a checksum, still reads and still finds its copy.
         let old = """
         {"device":"Card","keys":["n:img_1.jpg|7|-"],"placed":{"n:img_1.jpg|7|-":{"reference":"\(placed.reference)","size":7,\

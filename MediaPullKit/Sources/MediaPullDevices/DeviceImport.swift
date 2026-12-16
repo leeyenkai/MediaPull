@@ -102,7 +102,8 @@ public actor ImportedIndex {
     public struct Placed: Codable, Sendable, Equatable {
         public var reference: String
         public var size: Int64
-        /// Only in records made before round 19; kept so they still read.
+        /// Written empty since round 19 (nothing hashes copies), so a record still reads in 1.9.2, which needs the key
+        /// (E23-2); records made before hold a checksum.
         public var sha256: String?
     }
 
@@ -155,7 +156,7 @@ public actor ImportedIndex {
         if let url, let reference = OperationJournal.reference(url.path),
            let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value
         {
-            placed[key] = Placed(reference: reference, size: size)
+            placed[key] = Placed(reference: reference, size: size, sha256: "")
         }
         if key.hasPrefix("n:"), let bar = key.lastIndex(of: "|"), let seconds = Int(key[key.index(after: bar)...]) {
             offsets[key] = TimeZone.current.secondsFromGMT(for: Date(timeIntervalSince1970: TimeInterval(seconds)))
